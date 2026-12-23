@@ -1,4 +1,4 @@
-//! The agent's file access under `twizbox-broker` (`--broker`).
+//! The agent under `twizbox-broker` (`--broker`).
 //!
 //! In broker mode the read tools (`list_files`, `read_file`, `search`) never
 //! touch the filesystem. Each call asks the broker for this task's read
@@ -19,6 +19,9 @@
 //! Even file names come through a gate: the broker seals the listing a read
 //! credential shows, and only the read tool can read it.
 //!
+//! None of this could be skipped by going around it: the whole program is confined
+//! (see `confine`), so what isn't granted, files or not, is refused by the kernel.
+//!
 //! State lives in a thread-local, not in `Agent`: delegated child agents
 //! (`tool_delegate`) build their own `Agent` on the same thread and must share
 //! the same broker session.
@@ -33,6 +36,7 @@ use twizzler::object::ObjID;
 use twizzler_abi::syscall::sys_sctx_attach;
 use twizzler_rt_abi::error::{NamingError, TwzError};
 
+use super::confine;
 use crate::cred::caveats::{Tool, inside, normalize_path, split_path};
 use crate::cred::channel::ChannelIds;
 use crate::cred::client::{BrokerClient, BrokeredModel};
@@ -67,13 +71,32 @@ thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-/// Connect to the broker, and return the model it provides. Call once, on the
-/// thread that runs the agent.
+/// Connect to the broker, confine this program (see `confine`), and return the
+/// model the broker provides. Call once, on the thread that runs the agent.
 pub fn connect(ids: ChannelIds) -> Result<BrokeredModel> {
     let client = Arc::new(Mutex::new(BrokerClient::connect(ids)?));
-    let model = BrokeredModel::new(client.clone())?;
-    SESSION.with(|s| *s.borrow_mut() = Some(Session { client, attached: BTreeSet::new(), routine: None, read_tool: None }));
-    Ok(model)
+    let context = {
+        let mut client = client.lock().map_err(|_| anyhow!("the broker channel failed"))?;
+        let own = confine::own_objects(&client.channel_addresses())?;
+        client.confine(&own)?
+    };
+    SESSION.with(|s| *s.borrow_mut() = Some(Session { client: client.clone(), attached: BTreeSet::new(), routine: None, read_tool: None }));
+    confine::enter(hex_id(&Value::String(context))?)?;
+    BrokeredModel::new(client)
+}
+
+/// Have the broker print `text`. Returns whether there is one.
+pub fn print(stderr: bool, text: &str) -> bool {
+    SESSION.with(|s| {
+        // Can't print while a request is being made, which nothing here does.
+        let Ok(s) = s.try_borrow() else { return true };
+        let Some(session) = s.as_ref() else { return false };
+        if let Ok(mut client) = session.client() {
+            // Nowhere to report a failure to.
+            let _ = client.output(stderr, text);
+        }
+        true
+    })
 }
 
 /// Whether this thread is running under the broker.
@@ -123,7 +146,7 @@ pub fn write(path: &str, content: &[u8]) -> Result<&'static str> {
             bail!("no {tool} permission for {path}: {reason}");
         }
         let context = hex_id(&reply["context"])?;
-        let target = hex_id(&reply["target"])?;
+        let target = address(&reply["target_address"])?;
         let entry = reply["entry"].as_u64().ok_or_else(|| anyhow!("broker reply has no entry"))? as u32;
         let routine = gated_tool(&reply)?;
         attach(session, context)?;
@@ -146,6 +169,7 @@ pub fn call_routine_raw(read_tool: bool, entry: u32, target: ObjID, op: u32, con
     let Some(tool) = tool else {
         bail!("no such tool this task yet: do a write (or, for the read tool, a read) first");
     };
+    let target = address_of(target).ok_or_else(|| anyhow!("the broker has not mapped {target}, and this process can't"))?;
     if op == OP_READ {
         return tool.read(target, entry).map(|bytes| bytes.len());
     }
@@ -155,15 +179,8 @@ pub fn call_routine_raw(read_tool: bool, entry: u32, target: ObjID, op: u32, con
 /// Every object id the broker reports for negative tests (empty unless the
 /// broker runs with `--attack-tools`).
 pub fn attack_targets() -> Vec<(String, ObjID, String)> {
-    let reply = SESSION.with(|s| {
-        let mut s = s.borrow_mut();
-        s.as_mut().map(|session| session.client()?.attack_targets())
-    });
-    let Some(Ok(reply)) = reply else { return Vec::new() };
-    reply["targets"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    attack_reply()
+        .iter()
         .filter_map(|t| {
             let id = hex_id(&t["objid"]).ok()?;
             Some((t["label"].as_str()?.to_string(), id, t["note"].as_str().unwrap_or("").to_string()))
@@ -171,18 +188,40 @@ pub fn attack_targets() -> Vec<(String, ObjID, String)> {
         .collect()
 }
 
+fn attack_reply() -> Vec<Value> {
+    let reply = SESSION.with(|s| {
+        let mut s = s.borrow_mut();
+        s.as_mut().map(|session| session.client()?.attack_targets())
+    });
+    match reply {
+        Some(Ok(mut reply)) => reply["targets"].as_array_mut().map(std::mem::take).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where the broker has mapped one of the attack targets.
+pub fn address_of(object: ObjID) -> Option<usize> {
+    let targets = attack_reply();
+    let target = targets.iter().find(|t| hex_id(&t["objid"]).is_ok_and(|id| id == object))?;
+    address(&target["address"]).ok()
+}
+
 /// This task's read credential, attached and ready to use.
 pub struct ReadGrant {
     tool: GatedTool,
-    /// Each covered file's object, and its entry in the tool's record.
-    pub files: BTreeMap<String, (ObjID, u32)>,
+    /// Each covered file's address, and its entry in the tool's record.
+    pub files: Files,
     /// The sealed listing and its entry.
-    listing: (ObjID, u32),
+    listing: (usize, u32),
 }
 
 fn hex_id(value: &Value) -> Result<ObjID> {
     let text = value.as_str().ok_or_else(|| anyhow!("broker sent a non-string object id"))?;
     Ok(ObjID::from(u128::from_str_radix(text, 16).map_err(|_| anyhow!("broker sent a bad object id {text:?}"))?))
+}
+
+fn address(value: &Value) -> Result<usize> {
+    value.as_u64().map(|address| address as usize).ok_or_else(|| anyhow!("broker sent no address"))
 }
 
 /// The gated tool a broker reply describes.
@@ -191,7 +230,7 @@ fn gated_tool(reply: &Value) -> Result<GatedTool> {
         .as_str()
         .and_then(|hex| usize::from_str_radix(hex, 16).ok())
         .ok_or_else(|| anyhow!("broker reply has no entry offset"))?;
-    Ok(GatedTool { object: hex_id(&reply["routine"])?, entry_offset })
+    Ok(GatedTool { start: address(&reply["tool_address"])?, entry_offset })
 }
 
 /// Ask the broker for this task's read credential and attach its context.
@@ -214,15 +253,15 @@ pub fn read_grant() -> Result<ReadGrant> {
         attach(session, context)?;
         session.read_tool = Some(tool);
         let mut files = BTreeMap::new();
-        for (path, id) in grant["files"].as_object().into_iter().flatten() {
+        for (path, start) in grant["addresses"].as_object().into_iter().flatten() {
             let entry = grant["entries"][path.as_str()]
                 .as_u64()
                 .ok_or_else(|| anyhow!("broker reply has no entry for {path}"))?;
-            files.insert(path.clone(), (hex_id(id)?, entry as u32));
+            files.insert(path.clone(), (address(start)?, entry as u32));
         }
         let listing_entry =
             grant["listing_entry"].as_u64().ok_or_else(|| anyhow!("broker reply has no listing entry"))?;
-        let listing = (hex_id(&grant["listing"])?, listing_entry as u32);
+        let listing = (address(&grant["listing_address"])?, listing_entry as u32);
         Ok(ReadGrant { tool, files, listing })
     })
 }
@@ -244,7 +283,7 @@ impl ReadGrant {
     }
 }
 
-type Files = BTreeMap<String, (ObjID, u32)>;
+type Files = BTreeMap<String, (usize, u32)>;
 
 /// The workspace-relative form of a tool's path argument ("." for the root).
 pub fn workspace_path(raw: &str) -> Result<String> {
@@ -302,7 +341,7 @@ mod tests {
     use super::*;
 
     fn files() -> (Files, Vec<String>) {
-        let covered = [("src/app.py".to_string(), (ObjID::from(1u128), 0))].into();
+        let covered = [("src/app.py".to_string(), (0x4000_0000, 0))].into();
         (covered, ["README.md", "src/app.py", "src/util.py", "src/deep/x.py"].map(String::from).to_vec())
     }
 

@@ -41,6 +41,10 @@ pub const MAX_FILES_PER_CONTEXT: usize = 64;
 /// for the listing) is declined rather than silently truncated.
 pub const MAX_READ_FILES: usize = MAX_ENTRIES - 1;
 
+/// Most objects the agent may name as its own. Code and data for each library, a
+/// stack and some heap: far fewer than this.
+const MAX_OWN_OBJECTS: usize = 64;
+
 /// Most output tokens the agent can ask for in one model call.
 const MAX_MODEL_TOKENS: usize = 16_384;
 
@@ -83,8 +87,32 @@ pub struct EntrySpec {
     pub max_bytes: u64,
 }
 
+/// How an object is to be mapped. This only limits a mapping further: the
+/// security context decides whether an access is allowed at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Access {
+    Read,
+    Write,
+    /// Everything: a tool runs, and writes its own state and stack.
+    Tool,
+}
+
+/// An object the agent program itself is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnObject {
+    pub id: u128,
+    /// Code, which is then not writable; otherwise data, which is not executable.
+    pub code: bool,
+}
+
 /// Turns grants into enforcement.
 pub trait Authority {
+    /// Make the context that confines the agent, allowing it `own` and, from then
+    /// on, to attach the contexts of the tools it is granted. Returns its id.
+    fn confine(&mut self, own: &[OwnObject]) -> Result<u128>;
+    /// Map `object`, until the end of the task after this one, and give the address
+    /// of its start.
+    fn address(&mut self, object: u128, access: Access) -> Result<usize>;
     /// Make a read tool for `task` that reads exactly `files`, given as
     /// `(object, tag)`, and `listing`, which it seals in an object of its own.
     /// Each file's entry index is its index in `files`; the listing's is the one
@@ -158,6 +186,12 @@ pub struct Broker<A: Authority> {
     previous: Vec<(String, u128, String)>,
     /// The agent's model, and how many calls each task may make.
     model: Option<(Arc<dyn ModelClient>, usize)>,
+    /// Whether the agent has been given the context that confines it.
+    confined: bool,
+    /// Other attack targets: `(label, object, address, note)`.
+    extra_targets: Vec<(String, u128, usize, String)>,
+    /// Prints the agent's output: `(to stderr, text)`.
+    output: Box<dyn Fn(bool, &str)>,
 }
 
 /// Which paths a read grant shows in listings, and which it lets the agent
@@ -256,7 +290,7 @@ impl<A: Authority> Broker<A> {
         read_prompt: Box<dyn FnMut() -> Option<String>>,
         log: Box<dyn Fn(&str)>,
     ) -> Self {
-        Self { minter, authority, manifest, read_prompt, log, task: None, attack_mode: false, previous: Vec::new(), model: None }
+        Self { minter, authority, manifest, read_prompt, log, task: None, attack_mode: false, previous: Vec::new(), model: None, confined: false, extra_targets: Vec::new(), output: Box::new(|_, _| {}) }
     }
 
     /// Turn on negative-test mode: the agent may ask for every object id in
@@ -268,6 +302,16 @@ impl<A: Authority> Broker<A> {
     /// cover.
     pub fn set_attack_mode(&mut self, on: bool) {
         self.attack_mode = on;
+    }
+
+    /// List another object, already mapped, as an attack target.
+    pub fn add_attack_target(&mut self, target: (String, u128, usize, String)) {
+        self.extra_targets.push(target);
+    }
+
+    /// Where to print what the agent says. Without this it is dropped.
+    pub fn set_output(&mut self, output: Box<dyn Fn(bool, &str)>) {
+        self.output = output;
     }
 
     /// Answer the agent's model calls with `model`, at most `max_calls` per task.
@@ -291,6 +335,11 @@ impl<A: Authority> Broker<A> {
     pub fn handle(&mut self, mut request: Value) -> (Value, bool) {
         let op = request.get("op").and_then(Value::as_str).unwrap_or("").to_string();
         let result = match op.as_str() {
+            "confine" => self.confine(&request),
+            "output" => self.print(&request),
+            // Fail closed: an agent that hasn't confined itself gets no work, and so
+            // never sees anything untrusted.
+            "next_prompt" if !self.confined => Err(anyhow::anyhow!("the agent is not confined")),
             "next_prompt" => return self.next_prompt(),
             "request_credentials" => self.request_credentials(request.get("tools")),
             "prepare" => self.prepare(request.get("intent"), request.get("path")),
@@ -304,6 +353,41 @@ impl<A: Authority> Broker<A> {
             Ok(reply) => (reply, true),
             Err(error) => (json!({"error": format!("{error:#}")}), true),
         }
+    }
+
+    /// Give the agent the context to confine itself with, once. It names its own
+    /// objects: it is still running only its own startup code, and none of them
+    /// becomes more accessible than its default protections make it to everyone.
+    fn confine(&mut self, request: &Value) -> Result<Value> {
+        if self.confined {
+            bail!("the agent is already confined");
+        }
+        let objects = request["objects"].as_array().context("objects must be a list")?;
+        if objects.is_empty() || objects.len() > MAX_OWN_OBJECTS {
+            bail!("the agent named {} objects, expected 1 to {MAX_OWN_OBJECTS}", objects.len());
+        }
+        let own = objects
+            .iter()
+            .map(|object| {
+                let id = object["id"].as_str().context("an object has no id")?;
+                Ok(OwnObject {
+                    id: u128::from_str_radix(id, 16).context("bad object id")?,
+                    code: object["code"].as_bool().context("an object has no kind")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let context = self.authority.confine(&own)?;
+        self.confined = true;
+        Ok(json!({"context": format!("{context:032x}")}))
+    }
+
+    /// Print something for the agent, which has no terminal. Without control
+    /// characters, so that it can't rewrite what is already on the screen.
+    fn print(&mut self, request: &Value) -> Result<Value> {
+        let text = request["text"].as_str().context("text must be a string")?;
+        let text: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+        (self.output)(request["stderr"].as_bool().unwrap_or(false), &text);
+        Ok(json!({}))
     }
 
     /// End the current task, if any: fold in what its routine did, revoke
@@ -478,6 +562,21 @@ impl<A: Authority> Broker<A> {
                     continue;
                 }
             };
+            let mapped = (|| {
+                let mut addresses = serde_json::Map::new();
+                for (path, id) in &files {
+                    addresses.insert(path.clone(), json!(self.authority.address(*id, Access::Read)?));
+                }
+                let tool = self.authority.address(info.object, Access::Tool)?;
+                Ok::<_, anyhow::Error>((tool, self.authority.address(listing, Access::Read)?, addresses))
+            })();
+            let (tool_address, listing_address, addresses) = match mapped {
+                Ok(mapped) => mapped,
+                Err(error) => {
+                    declined.insert(tool.as_str().into(), json!(format!("{error:#}")));
+                    continue;
+                }
+            };
             let grant = self.minter.grant(&task.id, tool, bound.clone(), &reasoning);
             (self.log)(&format!(
                 "MINTED   read: {} file(s), tool {:032x}, context {:032x}, id={}",
@@ -497,6 +596,9 @@ impl<A: Authority> Broker<A> {
                 "routine": format!("{:032x}", info.object),
                 "context": format!("{:032x}", info.context),
                 "entry_offset": format!("{:x}", info.entry),
+                "tool_address": tool_address,
+                "listing_address": listing_address,
+                "addresses": addresses,
                 "files": files,
                 "entries": entries,
                 "listing": format!("{listing:032x}"),
@@ -561,6 +663,16 @@ impl<A: Authority> Broker<A> {
         };
         for (label, id, note) in current.iter().chain(&self.previous) {
             targets.push(json!({"label": label, "objid": format!("{id:032x}"), "note": note}));
+        }
+        for target in &mut targets {
+            let id = u128::from_str_radix(target["objid"].as_str().unwrap_or(""), 16)?;
+            // Gone for good if this fails, and then there is nothing to attack.
+            if let Ok(address) = self.authority.address(id, Access::Tool) {
+                target["address"] = json!(address);
+            }
+        }
+        for (label, id, address, note) in &self.extra_targets {
+            targets.push(json!({"label": label, "objid": format!("{id:032x}"), "address": address, "note": note}));
         }
         Ok(json!({"targets": targets}))
     }
@@ -646,7 +758,11 @@ impl<A: Authority> Broker<A> {
             }
         };
         let target = task.entries[index as usize].target;
+        let tool_address = self.authority.address(info.object, Access::Tool)?;
+        let target_address = self.authority.address(target, Access::Write)?;
         Ok(json!({
+            "tool_address": tool_address,
+            "target_address": target_address,
             "tool": tool.as_str(),
             "routine": format!("{:032x}", info.object),
             "context": format!("{:032x}", info.context),
@@ -680,11 +796,19 @@ mod tests {
         ended: Vec<String>,
         deleted: Vec<u128>,
         no_blob: bool,
+        own: Vec<OwnObject>,
     }
 
     type Shared = Rc<RefCell<FakeAuthority>>;
 
     impl Authority for Shared {
+        fn confine(&mut self, own: &[OwnObject]) -> Result<u128> {
+            self.borrow_mut().own = own.to_vec();
+            Ok(0xCC)
+        }
+        fn address(&mut self, object: u128, _access: Access) -> Result<usize> {
+            Ok(object as usize * 0x1000)
+        }
         fn grant_read(&mut self, task: &str, files: &[(u128, u128)], listing: &[u8]) -> Result<(RoutineInfo, u128)> {
             let mut me = self.borrow_mut();
             if me.no_blob {
@@ -757,12 +881,18 @@ mod tests {
         );
         let mut prompts: Vec<String> = prompts.into_iter().map(String::from).collect();
         prompts.reverse();
-        let broker = Broker::new(
+        let mut broker = Broker::new(
             minter,
             authority.clone(),
             manifest(),
             Box::new(move || prompts.pop()),
             Box::new(|_: &str| {}),
+        );
+        assert!(broker.handle(json!({"op": "next_prompt"})).0["error"].as_str().unwrap().contains("not confined"));
+        let own = json!([{"id": "c0de", "code": true}, {"id": "da7a", "code": false}]);
+        assert_eq!(
+            broker.handle(json!({"op": "confine", "objects": own})).0,
+            json!({"context": format!("{:032x}", 0xCCu128)})
         );
         (broker, authority)
     }
@@ -957,6 +1087,30 @@ mod tests {
         let reply = prepare(&mut b, "write", "a.py");
         assert!(reply["declined"].as_str().unwrap().contains("not built"));
         assert!(auth.borrow().entries.is_empty());
+    }
+
+    // --- the agent itself -----------------------------------------------------------------
+
+    #[test]
+    fn the_agent_is_confined_once_to_the_objects_it_names() {
+        let (mut b, auth) = broker(json!({}), vec!["one"]);
+        assert_eq!(
+            auth.borrow().own,
+            [OwnObject { id: 0xc0de, code: true }, OwnObject { id: 0xda7a, code: false }]
+        );
+        let again = b.handle(json!({"op": "confine", "objects": [{"id": "1", "code": false}]})).0;
+        assert!(again["error"].as_str().unwrap().contains("already"));
+        assert_eq!(auth.borrow().own.len(), 2);
+    }
+
+    #[test]
+    fn the_agents_output_cannot_control_the_terminal() {
+        let (mut b, _) = broker(json!({}), vec![]);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        b.set_output(Box::new(move |stderr, text| sink.borrow_mut().push((stderr, text.to_string()))));
+        b.handle(json!({"op": "output", "stderr": true, "text": "a\u{1b}[2J\rb\tc\n"}));
+        assert_eq!(*seen.borrow(), [(true, "a[2Jb\tc\n".to_string())]);
     }
 
     // --- model calls ----------------------------------------------------------------------

@@ -14,7 +14,7 @@ use twizzler_rt_abi::{
     object::MapFlags,
 };
 
-use super::{CtxMapItem, CtxMapItemType, SecCtxBase, SecCtxFlags};
+use super::{CtxMapItem, CtxMapItemType, Mask, SecCtxBase, SecCtxFlags};
 use crate::{
     sec_ctx::{MAP_ITEMS_PER_OBJ, OBJECT_ROOT_OFFSET},
     Cap, Del,
@@ -137,6 +137,24 @@ impl SecCtx {
         #[cfg(feature = "log")]
         log::debug!("Added capability at ptr: {:#?}", ptr);
         Ok(())
+    }
+
+    /// In a `DENY_DEFAULTS` context, let `target`'s own default protections apply, up to `prots`.
+    pub fn allow_defaults(&mut self, target: ObjID, prots: Protections) -> Result<(), TwzError> {
+        let mut tx = self.uobj.clone().into_tx()?;
+        tx.base_mut()
+            .masks
+            .insert(target, Mask::new(target, prots, Protections::empty()))
+            .map_err(|_| TwzError::Resource(ResourceError::OutOfResources))?;
+        tx.commit()
+    }
+
+    /// Remove every `Cap` for `target`, making room for another target. The kernel may go on using
+    /// a result it has cached, so this is not a way to revoke anything (see [`Self::revoke`]).
+    pub fn remove_target(&mut self, target: ObjID) -> Result<(), TwzError> {
+        let mut tx = self.uobj.clone().into_tx()?;
+        tx.base_mut().map.remove(&target);
+        tx.commit()
     }
 
     /// Insert a `Del` into this `SecCtx`.

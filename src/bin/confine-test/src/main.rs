@@ -756,6 +756,29 @@ fn main() {
         );
     }
 
+    // Objects the context has a mask for: their own default protections apply, up to the mask.
+    // These have no signing key, so no capability could be made for them.
+    for (name, default_prots, mask, op, expected) in [
+        ("an ordinary object the context allows can be read and written", R | W, R | W, READ_WRITE, STEP2),
+        ("but not written if it allows only reading", R | W, R, READ_WRITE, STEP1),
+        ("and never beyond the object's default protections", R, R | W, READ_WRITE, STEP1),
+        ("so a sealed object stays sealed", Protections::empty(), R | W, READ, CONFINED),
+    ] {
+        let source = ObjectBuilder::<Word>::default().build(Word(SECRET)).expect("create source");
+        let page = NULLPAGE_SIZE as u64;
+        let spec = ObjectCreate::new(Default::default(), Default::default(), None, Default::default(), default_prots);
+        let copy = ObjectSource::new_copy(source.id(), page, page, NULLPAGE_SIZE);
+        let target = twizzler_abi::syscall::sys_object_create(spec, &[copy.into()], &[]).expect("create target");
+        let flags = MapFlags::READ | MapFlags::WRITE;
+        let target = twizzler_rt_abi::object::twz_rt_map_object(target, flags).expect("map target");
+        let mut ctx = lab.context(deny);
+        ctx.allow_defaults(target.id(), mask).expect("allow defaults");
+        let probe = lab.probe(&mut ctx, op, target.start() as u64 + page, none);
+        probe.start(ctx.id());
+        let stage = probe.wait_for(expected + 1);
+        results.check(name, stage == expected, format!("stage {stage}, expected {expected}"));
+    }
+
     // The kernel used to ask the pager for a missing object forever.
     let missing = Object::<Word>::map(ObjID::from(0x1234_5678_9abc_def0_0fed_cba9_8765_4321u128), MapFlags::READ);
     results.check(

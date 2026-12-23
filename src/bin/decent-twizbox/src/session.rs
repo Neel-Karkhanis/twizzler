@@ -33,7 +33,8 @@ pub struct Session {
 
 #[derive(Debug, Clone)]
 pub struct SessionStore {
-    root: PathBuf,
+    /// `None` if sessions aren't saved.
+    root: Option<PathBuf>,
 }
 
 impl SessionStore {
@@ -41,15 +42,27 @@ impl SessionStore {
         let root = root.as_ref().to_path_buf();
         std::fs::create_dir_all(&root)
             .with_context(|| format!("failed to create session directory {}", root.display()))?;
-        Ok(Self { root })
+        Ok(Self { root: Some(root) })
     }
 
-    pub fn path(&self, session_id: &str) -> PathBuf {
-        self.root.join(format!("{session_id}.json"))
+    /// A store that saves nothing: a confined agent has no files.
+    pub fn none() -> Self {
+        Self { root: None }
+    }
+
+    fn root(&self) -> Result<&Path> {
+        self.root.as_deref().context("sessions aren't saved here")
+    }
+
+    pub fn path(&self, session_id: &str) -> Result<PathBuf> {
+        Ok(self.root()?.join(format!("{session_id}.json")))
     }
 
     pub fn save(&self, session: &Session) -> Result<PathBuf> {
-        let path = self.path(&session.id);
+        if self.root.is_none() {
+            return Ok(PathBuf::new());
+        }
+        let path = self.path(&session.id)?;
         let text = serde_json::to_string_pretty(session)?;
         std::fs::write(&path, text)
             .with_context(|| format!("failed to write session {}", path.display()))?;
@@ -57,14 +70,14 @@ impl SessionStore {
     }
 
     pub fn load(&self, session_id: &str) -> Result<Session> {
-        let path = self.path(session_id);
+        let path = self.path(session_id)?;
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read session {}", path.display()))?;
         Ok(serde_json::from_str(&text)?)
     }
 
     pub fn latest(&self) -> Result<Option<String>> {
-        let mut files = std::fs::read_dir(&self.root)?
+        let mut files = std::fs::read_dir(self.root()?)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "json"))

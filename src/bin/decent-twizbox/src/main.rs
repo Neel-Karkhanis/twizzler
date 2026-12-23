@@ -283,7 +283,11 @@ fn build_agent(
     approval_policy: ApprovalPolicy,
     workspace: WorkspaceContext,
 ) -> Result<Agent> {
-    let store = SessionStore::new(workspace.repo_root.join(".twizbox").join("sessions"))?;
+    let store = if args.broker.is_some() {
+        SessionStore::none()
+    } else {
+        SessionStore::new(workspace.repo_root.join(".twizbox").join("sessions"))?
+    };
     let session_id = match args.resume.as_deref() {
         Some("latest") => store.latest()?,
         other => other.map(ToString::to_string),
@@ -306,27 +310,26 @@ fn build_agent(
     }
 }
 
-/// The agent under `twizbox-broker`: no terminal input and no filesystem
-/// access. Each prompt comes from the broker, and asking for the next one ends
-/// the current task, which revokes every credential issued for it. The read
+/// The agent under `twizbox-broker`: confined, with no terminal, files or network
+/// of its own (see `agent::tools::confine`). Each prompt comes from the broker,
+/// and asking for the next one ends the current task, which revokes every credential issued for it. The read
 /// tools work from the task's read credential and writes go through the
 /// task's gated caveat routine (see `agent::tools::brokered`), so the y/n
 /// approval is replaced by those checks.
 fn run_brokered(args: &Args, ids: &str) -> Result<()> {
-    // The broker makes the model calls, so there is no key here and no network.
+    // The broker makes the model calls, so there is no key here and no network. From
+    // here on the agent is confined, and may not use `std` for output (or files...).
     let model = Agent::connect_broker(twizbox::cred::channel::ChannelIds::parse(ids)?)?;
     // Credentials replace the y/n approval: every write is checked by the
     // broker, the caveat routine and the kernel instead.
     let mut agent = build_agent(args, Arc::new(model), ApprovalPolicy::Auto, WorkspaceContext::brokered(&args.cwd))?;
-    println!(
-        "{}",
-        build_welcome(&agent, &resolved_model(args), args.provider.as_str())
-    );
+    let say = |stderr, text: &str| twizbox::output::write(stderr, format_args!("{text}\n"));
+    say(false, &build_welcome(&agent, &resolved_model(args), args.provider.as_str()).to_string());
     while let Some(prompt) = Agent::next_brokered_prompt()? {
-        println!();
+        say(false, "");
         match agent.ask(&prompt) {
-            Ok(answer) => println!("{answer}"),
-            Err(error) => eprintln!("{error:?}"),
+            Ok(answer) => say(false, &answer),
+            Err(error) => say(true, &format!("{error:?}")),
         }
     }
     Ok(())
@@ -373,7 +376,11 @@ fn main() -> Result<()> {
     }
 
     if let Some(ids) = &args.broker {
-        return run_brokered(&args, ids);
+        let result = run_brokered(&args, ids);
+        if let Err(error) = &result {
+            twizbox::output::write(true, format_args!("the agent failed: {error:?}\n"));
+        }
+        Agent::exit_brokered(result.is_err().into());
     }
 
     // ---- Normal agent path (the REPL, or a one-shot prompt) from here on. ----

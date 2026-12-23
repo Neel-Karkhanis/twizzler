@@ -28,3 +28,5 @@ twizzler-rt-abi = "0.99"
 twizzler-security = { workspace = true, features = ["user"] }
 # The broker <-> agent channel (cred::channel).
 twizzler-queue = { workspace = true }
+# What the agent is made of (agent::tools::confine).
+monitor-api = { workspace = true }

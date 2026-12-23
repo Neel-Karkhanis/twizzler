@@ -7412,6 +7412,7 @@ dependencies = [
  "chrono",
  "clap",
  "libc",
+ "monitor-api",
  "regex",
  "serde",
  "serde_json",

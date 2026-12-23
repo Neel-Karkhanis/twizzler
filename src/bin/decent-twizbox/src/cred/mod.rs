@@ -38,27 +38,29 @@
 //! user --stdin--> twizbox-broker   (trusted: signing key, classifier, minter)
 //!                      |  queue + buffer objects (`channel`)
 //!                      v
-//!                 twizbox --broker (untrusted LLM loop, a child compartment)
+//!                 twizbox --broker (untrusted LLM loop, a confined child compartment)
 //! ```
 //!
 //! The broker is the program the user runs: it owns the terminal, so the
 //! classifier only ever sees prompts the user actually typed. It loads the
 //! agent as a child compartment and answers its requests ([`broker`]).
 //!
-//! # Known gap: the null context (deferred)
+//! # Confinement
 //!
-//! Every user thread keeps the kernel's null context (id 0) attached after
-//! the runtime switches it into its compartment's context, and the kernel lets
-//! any thread switch back into it explicitly. The fault handler gives the null
-//! context every permission with no checks. So code that can issue raw
-//! syscalls -- not the tools the model drives, but real arbitrary code
-//! execution in the agent -- can currently switch off all of the enforcement
-//! above. Likewise it can attach any context whose id it learns, as
-//! `sys_sctx_attach` only asks for READ on the context object, which default
-//! protections give. Nothing here depends on either staying possible.
+//! The above only covers sealed objects. An ordinary program can also open network
+//! connections, use anything whose default protections allow it, and switch to the
+//! kernel's null context, which is allowed everything. So the agent gives all that
+//! up: before asking for its first prompt it enters `AgentCtx`, a
+//! `SecCtxFlags::DENY_DEFAULTS` context the broker makes for it, which allows only
+//! its own code and memory, the channel, and the tools it holds a token for. It
+//! can't leave, and the kernel refuses it every system call that could widen what it
+//! can reach (`src/bin/confine-test` checks these rules). The model calls and the
+//! terminal are the broker's.
 //!
-//! The kernel closes both for a thread in a `SecCtxFlags::DENY_DEFAULTS`
-//! context (see `src/bin/confine-test`). The agent doesn't run in one yet.
+//! What this rests on: the agent's own startup code, which names the objects it is
+//! made of and enters the context. The broker gives out no prompt before it has made
+//! the context, but can't see whether the agent entered it. That code runs before
+//! the agent has received anything untrusted.
 
 pub mod authority;
 pub mod broker;

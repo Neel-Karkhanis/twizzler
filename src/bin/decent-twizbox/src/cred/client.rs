@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
+use twizzler::object::ObjID;
 
 use super::caveats::Tool;
 use super::channel::{AgentEnd, ChannelIds};
@@ -29,6 +30,24 @@ impl BrokerClient {
     /// The next prompt the user typed, or `None` when they asked to exit.
     /// Asking for it ends the previous task, which revokes everything granted
     /// for it.
+    /// Ask for the context to confine this program with: it allows `own` (object,
+    /// is it code) and what the broker grants later. Given as hex.
+    pub fn confine(&mut self, own: &[(ObjID, bool)]) -> Result<String> {
+        let objects: Vec<Value> =
+            own.iter().map(|(id, code)| json!({"id": format!("{:032x}", id.raw()), "code": code})).collect();
+        let reply = self.end.call(&json!({"op": "confine", "objects": objects}))?;
+        reply["context"].as_str().map(str::to_string).ok_or_else(|| anyhow!("broker reply has no context"))
+    }
+
+    /// Have the broker print `text`.
+    pub fn output(&mut self, stderr: bool, text: &str) -> Result<()> {
+        self.end.call(&json!({"op": "output", "stderr": stderr, "text": text})).map(|_| ())
+    }
+
+    pub fn channel_addresses(&self) -> [usize; 2] {
+        self.end.addresses()
+    }
+
     pub fn next_prompt(&mut self) -> Result<Option<String>> {
         let reply = self.end.call(&json!({"op": "next_prompt"}))?;
         if reply.get("exit").and_then(Value::as_bool) == Some(true) {

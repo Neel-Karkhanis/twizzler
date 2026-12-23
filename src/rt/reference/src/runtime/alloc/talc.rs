@@ -54,6 +54,23 @@ impl LocalAllocator {
     }
 }
 
+/// Write the slots of the objects the heap is made of to `slots`, as many as fit, and return how
+/// many there are. For a program about to give up access to everything but its own memory.
+#[no_mangle]
+pub unsafe extern "C" fn __twz_rt_heap_slots(slots: *mut usize, len: usize) -> usize {
+    let inner = LOCAL_ALLOCATOR.inner.lock();
+    let oom = &inner.talc.oom_handler;
+    let all = oom.objects.iter().chain(oom.list_obj.iter());
+    let mut count = 0;
+    for (slot, _) in all {
+        if count < len {
+            slots.add(count).write(*slot);
+        }
+        count += 1;
+    }
+    count
+}
+
 struct LocalAllocatorInner {
     talc: Talc<RuntimeOom>,
 }

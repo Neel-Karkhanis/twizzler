@@ -15,7 +15,8 @@
 //!    own authority.
 //! 2. Create the authority (signing key, sealed verifying key, `BrokerCtx`).
 //! 3. Import the workspace into sealed objects.
-//! 4. Serve the agent's requests until the user exits.
+//! 4. Serve the agent's requests until the user exits. The first one confines the
+//!    agent; it gets no prompt before that.
 
 mod demo;
 
@@ -32,7 +33,11 @@ use twizbox::cred::channel::{BrokerEnd, Served};
 use twizbox::cred::classifier::Classifier;
 use twizbox::cred::minter::{AuditLog, Minter};
 use twizbox::cred::workspace::collect_files;
-use twizbox::model::{ModelClient, OllamaModelClient, OpenRouterModelClient};
+use twizbox::model::{
+    ChatMessage, ChatReply, ModelClient, OllamaModelClient, OpenRouterModelClient, ToolSpec,
+};
+use twizzler_abi::object::MAX_SIZE;
+use twizzler_abi::syscall::sys_object_read_map;
 
 // Same optional local defaults the agent embeds (`decent-twizbox/local/`,
 // gitignored, created empty by that crate's build.rs, which runs first since
@@ -153,6 +158,32 @@ fn model_client(args: &Args, model: String, temperature: f64, top_p: f64) -> Res
     })
 }
 
+/// Says so while waiting for the model.
+struct Thinking(Arc<dyn ModelClient>);
+
+impl Thinking {
+    fn during<T>(call: impl FnOnce() -> T) -> T {
+        eprint!("\rthinking...");
+        let result = call();
+        eprint!("\r           \r");
+        result
+    }
+}
+
+impl ModelClient for Thinking {
+    fn complete(&self, prompt: &str, max_new_tokens: usize) -> Result<String> {
+        Self::during(|| self.0.complete(prompt, max_new_tokens))
+    }
+
+    fn supports_chat(&self) -> bool {
+        self.0.supports_chat()
+    }
+
+    fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec], max_new_tokens: usize) -> Result<ChatReply> {
+        Self::during(|| self.0.chat(messages, tools, max_new_tokens))
+    }
+}
+
 /// The agent's command line. `argv[0]` first, as the loader expects.
 fn agent_argv(args: &Args, channel: &str) -> Vec<String> {
     let mut argv = vec![
@@ -170,6 +201,20 @@ fn agent_argv(args: &Args, channel: &str) -> Vec<String> {
         argv.push("--attack-tools".to_string());
     }
     argv
+}
+
+/// An ordinary object, with nothing protecting it but the agent's confinement: one
+/// this program keeps its memory in.
+fn own_memory() -> Result<(String, u128, usize, String)> {
+    let address = Box::into_raw(Box::new(0u64)) as usize;
+    let info = sys_object_read_map(None, address / MAX_SIZE)
+        .map_err(|error| anyhow!("failed to find this program's memory: {error:?}"))?;
+    Ok((
+        "broker memory".to_string(),
+        info.id.raw(),
+        address / MAX_SIZE * MAX_SIZE,
+        "the broker's heap; not sealed, so only the agent's confinement protects it".to_string(),
+    ))
 }
 
 /// One prompt from the terminal; `None` on EOF or `exit`/`quit`.
@@ -229,8 +274,10 @@ fn main() -> Result<()> {
         .map_err(|error| anyhow!("failed to find the agent binary {}: {error:?}", args.agent_binary))?;
     let mut loader = CompartmentLoader::new("twizbox-agent", "twizbox", agent_id, NewCompartmentFlags::empty());
     loader.args(agent_argv(&args, &channel.ids().to_arg()));
-    // It would otherwise inherit all of ours, the API key included.
-    loader.env(std::env::vars().filter(|(name, _)| name != "OPENROUTER_API_KEY").map(|(name, value)| format!("{name}={value}")));
+    // It would otherwise inherit all of ours, the API key included. Making a
+    // backtrace takes more than it is allowed.
+    let kept = |name: &str| name != "OPENROUTER_API_KEY" && !name.ends_with("_BACKTRACE");
+    loader.env(std::env::vars().filter(|(name, _)| kept(name)).map(|(name, value)| format!("{name}={value}")));
     let agent = loader
         .load()
         .map_err(|error| anyhow!("failed to start the agent compartment: {error:?}"))?;
@@ -264,9 +311,18 @@ fn main() -> Result<()> {
     // 4. Serve until the user exits; every task is revoked as it ends.
     let mut broker = Broker::new(minter, authority, manifest, Box::new(read_prompt), Box::new(log));
     // Room for every step's retries and for delegated agents.
-    broker.set_model(model, (args.max_steps * 10).max(200));
+    broker.set_model(Arc::new(Thinking(model)), (args.max_steps * 10).max(200));
+    broker.set_output(Box::new(|stderr, text| {
+        if stderr {
+            eprint!("{text}");
+        } else {
+            print!("{text}");
+            let _ = std::io::stdout().flush();
+        }
+    }));
     if args.attack_tools {
         broker.set_attack_mode(true);
+        broker.add_attack_target(own_memory()?);
         log("NEGATIVE-TEST MODE: the agent can ask for every object id in play (see NEGATIVE_TESTS.md)");
     }
     let served = channel.serve(

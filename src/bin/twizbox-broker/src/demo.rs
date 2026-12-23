@@ -10,12 +10,12 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use anyhow::{Result, anyhow, bail};
 use twizbox::cred::authority::TwizzlerAuthority;
-use twizbox::cred::broker::Authority;
+use twizbox::cred::broker::{Access, Authority};
 use twizbox::cred::routine::{CaveatEntry, GatedTool, OP_READ, Request};
 use twizbox::cred::workspace::ImportFile;
 use twizzler_abi::object::NULLPAGE_SIZE;
 use twizzler_abi::syscall::sys_sctx_attach;
-use twizzler_rt_abi::object::{MapFlags, ObjID, twz_rt_map_object};
+use twizzler_rt_abi::object::ObjID;
 
 const TASK: &str = "demo";
 const TEXT: &[u8] = b"print(\"app\")\n";
@@ -38,12 +38,13 @@ pub enum Case {
     Overwrite,
 }
 
-/// What the broker tells the agent. Ids aren't secrets.
+/// What the broker tells the agent. Files are given by address; neither those nor
+/// ids are secrets.
 struct Granted {
     tool: GatedTool,
     context: ObjID,
-    covered: ObjID,
-    uncovered: ObjID,
+    covered: usize,
+    uncovered: usize,
 }
 
 pub fn run(case: Case) -> Result<()> {
@@ -99,9 +100,8 @@ pub fn run(case: Case) -> Result<()> {
         }
         Case::Direct => {
             println!("[demo] reading app.py without the tool, which must fault");
-            let file = twz_rt_map_object(covered, MapFlags::READ)?;
             // SAFETY: inside the mapping; the kernel decides whether it's allowed.
-            let _ = unsafe { file.start().add(NULLPAGE_SIZE).read_volatile() };
+            let _ = unsafe { ((covered + NULLPAGE_SIZE) as *const u8).read_volatile() };
         }
         Case::Uncovered => {
             println!("[demo] having the tool read secret.txt, which must fault");
@@ -119,7 +119,10 @@ fn broker(to_agent: Sender<Granted>, wait_reading: Receiver<()>) -> Result<()> {
     let (covered, tag) = import("app.py", TEXT)?;
     let (uncovered, _) = import("secret.txt", b"TOP SECRET\n")?;
     let (info, _) = authority.grant_read(TASK, &[(covered.raw(), tag)], b"[]")?;
-    let tool = GatedTool { object: ObjID::from(info.object), entry_offset: info.entry as usize };
+    let tool =
+        GatedTool { start: authority.address(info.object, Access::Tool)?, entry_offset: info.entry as usize };
+    let covered = authority.address(covered.raw(), Access::Read)?;
+    let uncovered = authority.address(uncovered.raw(), Access::Read)?;
     let _ = to_agent.send(Granted { tool, context: ObjID::from(info.context), covered, uncovered });
     if wait_reading.recv().is_ok() {
         authority.end_task(TASK)?;
@@ -138,19 +141,17 @@ fn expect_text(bytes: &[u8]) -> Result<()> {
 }
 
 /// A read whose destination is the tool's own record.
-fn read_into_tool(tool: &GatedTool, file: ObjID) -> Result<u64> {
-    let code = twz_rt_map_object(tool.object, MapFlags::READ | MapFlags::WRITE | MapFlags::EXEC)?;
-    let file = twz_rt_map_object(file, MapFlags::READ)?;
+fn read_into_tool(tool: &GatedTool, file: usize) -> Result<u64> {
     let request = Request {
         op: OP_READ,
         entry: 0,
         len: 4096,
-        data: code.start().wrapping_add(2 * NULLPAGE_SIZE),
-        target: file.start(),
+        data: (tool.start + 2 * NULLPAGE_SIZE) as *mut u8,
+        target: file as *mut u8,
     };
     // SAFETY: the tool's gated entry, as in `GatedTool`; the tool checks the request.
     Ok(unsafe {
-        let entry: CaveatEntry = core::mem::transmute(code.start().add(tool.entry_offset));
+        let entry: CaveatEntry = core::mem::transmute((tool.start + tool.entry_offset) as *const u8);
         entry(&request)
     })
 }

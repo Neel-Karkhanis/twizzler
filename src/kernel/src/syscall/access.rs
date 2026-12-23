@@ -36,7 +36,7 @@ pub fn object_access_ok(id: ObjID, prots: Protections) -> bool {
     let Some(ct) = current_thread_ref() else {
         return true;
     };
-    !ct.secctx.is_restricted() || ct.secctx.has_capability(id, prots)
+    !ct.secctx.is_restricted() || ct.secctx.confined_access_ok(id, prots)
 }
 
 /// Whether the current thread may have the kernel access `len` items of type `T` at `ptr` for it.

@@ -152,9 +152,18 @@ impl SecurityContext {
         // never applies to it -- otherwise a thread would linger in it on any executable mapping
         // the object's own default protections already allow.
         //
-        // a confining context ignores them altogether: only its capabilities grant anything.
+        // a confining context ignores them, except for the objects it has a mask for.
         let default_prots = match flags {
-            Some(flags) if flags.contains(SecCtxFlags::DENY_DEFAULTS) => Protections::empty(),
+            Some(flags) if flags.contains(SecCtxFlags::DENY_DEFAULTS) => {
+                if flags.contains(SecCtxFlags::REVOKED) {
+                    Protections::empty()
+                } else {
+                    self.kobj
+                        .as_ref()
+                        .and_then(|obj| obj.base().masks.get(&_id))
+                        .map_or(Protections::empty(), |mask| default_prots & mask.permmask)
+                }
+            }
             Some(flags) if flags.contains(SecCtxFlags::GATED) => default_prots & !Protections::EXEC,
             _ => default_prots,
         };
@@ -467,10 +476,14 @@ impl SecCtxMgr {
         self.restricted.load(Ordering::SeqCst)
     }
 
-    /// Whether the active context has a capability giving at least `prots` on `id`. Default
-    /// protections don't count.
-    pub fn has_capability(&self, id: ObjID, prots: Protections) -> bool {
-        let perms = self.lookup(id, Protections::empty());
+    /// Whether the active context, which is a `DENY_DEFAULTS` one, gives at least `prots` on `id`.
+    pub fn confined_access_ok(&self, id: ObjID, prots: Protections) -> bool {
+        // Only as far as the context's mask for it allows (see `SecurityContext::lookup`).
+        let default_prots = match lookup_object(id, LookupFlags::empty()) {
+            LookupResult::Found(obj) => obj.check_id().1,
+            _ => Protections::empty(),
+        };
+        let perms = self.lookup(id, default_prots);
         (perms.provide & !perms.restrict).contains(prots)
     }
 

@@ -3,8 +3,9 @@ use core::fmt::Display;
 use heapless::{index_map::FnvIndexMap, Vec};
 use twizzler_abi::object::{ObjID, Protections, NULLPAGE_SIZE};
 
-/// completely arbitrary amount of mask entries in a security context
-pub const MASKS_MAX: usize = 16;
+/// completely arbitrary amount of mask entries in a security context. Must be a power of two, and
+/// enough for a program's own code, data, stack and heap (see [`SecCtxFlags::DENY_DEFAULTS`]).
+pub const MASKS_MAX: usize = 64;
 /// Number of distinct target objects a security context can hold capabilities for. Must be a
 /// power of two (heapless `FnvIndexMap`). Raised from 16 so one per-task context can cover every
 /// file a credential names; changing it changes the `SecCtxBase` layout, so context objects
@@ -76,8 +77,11 @@ bitflags::bitflags! {
         /// by detaching it from every thread and unmapping what was mapped through it.
         const REVOKED = 4;
         /// Makes this `SecCtx` confining: objects' default protections grant nothing in it, so
-        /// only its capabilities give access. Entering it is one-way for the thread (and every
-        /// thread it spawns): the kernel drops all of the thread's ordinary contexts, including
+        /// only its capabilities give access. The exception is an object with a [`Mask`], whose
+        /// default protections apply as far as the mask allows: that is how a program keeps its
+        /// own code and memory, which nobody can sign capabilities for.
+        ///
+        /// Entering it is one-way for the thread (and every thread it spawns): the kernel drops all of the thread's ordinary contexts, including
         /// the null context, and refuses to attach new ones. From then on the thread can only
         /// move between this context and the `GATED` or `DENY_DEFAULTS` ones it already has.
         const DENY_DEFAULTS = 8;

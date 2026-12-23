@@ -217,6 +217,11 @@ impl AgentEnd {
         })
     }
 
+    /// An address in each of the channel's objects.
+    pub fn addresses(&self) -> [usize; 2] {
+        [self.endpoint.queue.handle().start() as usize, self.endpoint.buffer.start() as usize]
+    }
+
     /// Send one request and wait for its reply. A reply with an `error` field
     /// becomes an `Err`.
     pub fn call(&mut self, request: &Value) -> Result<Value> {

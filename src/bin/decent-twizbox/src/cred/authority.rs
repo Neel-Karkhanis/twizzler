@@ -30,14 +30,14 @@
 //! - **Per-task routine objects and read tools** (see `cred::routine`): the
 //!   caveat-routine blob plus a permission record and state, sealed.
 //!
-//! # Known gaps (deferred, see the null-context note in `cred/mod.rs`)
+//! - **`AgentCtx`**: the `DENY_DEFAULTS` context the agent runs in. It allows the
+//!   agent's own code and memory, the channel, and attaching the contexts of the
+//!   tools it currently holds a token for. The agent enters it before it asks for
+//!   its first prompt, and can't leave (see `agent::tools::confine`).
 //!
-//! `BrokerCtx` and the per-task contexts are protected from the agent only by
-//! the kernel's capability checks, which any thread can currently switch off
-//! by moving into the null context, and by `sys_sctx_attach` asking only for
-//! READ on the context object, which its default protections give everyone (a
-//! thread that learns `BrokerCtx`'s id could attach it).
-//! `BrokerCtx`'s id is never sent to the agent.
+//! `BrokerCtx` is an ordinary context, so any *unconfined* thread that learns its
+//! id could attach it. A confined one, like the agent, can't. Its id is never sent
+//! to the agent all the same.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::MaybeUninit;
@@ -51,12 +51,13 @@ use twizzler_abi::syscall::{
     sys_get_random, sys_object_create, sys_object_ctrl,
 };
 use twizzler_rt_abi::error::TwzError;
+use twizzler_rt_abi::object::{ObjectHandle, twz_rt_map_object};
 use twizzler_security::{
     Cap, Gate, HashingAlgo, Revoc, SecCtx, SecCtxBase, SecCtxFlags, SigningKey, SigningScheme,
     VerifyingKey,
 };
 
-use super::broker::{Authority, EntrySpec, EntryState, MAX_FILES_PER_CONTEXT, RoutineInfo};
+use super::broker::{Access, Authority, EntrySpec, EntryState, MAX_FILES_PER_CONTEXT, OwnObject, RoutineInfo};
 use super::routine::{
     self, CODE_OFFSET, ENTRIES_OFFSET, Entry, MAX_ENTRIES, OP_READ, RECORD_MAGIC, RECORD_OFFSET,
     ROUTINE_MAGIC, RecordHeader, RoutineBase, STATE_OFFSET, State,
@@ -148,6 +149,11 @@ pub struct TwizzlerAuthority {
     verifying_key: ObjID,
     broker_ctx: SecCtx,
     broker_targets: usize,
+    /// The context confining the agent, once it has asked for it.
+    agent_ctx: Option<SecCtx>,
+    /// What is mapped for the agent, this task and the last.
+    mapped: BTreeMap<(ObjID, Access), ObjectHandle>,
+    mapped_before: BTreeMap<(ObjID, Access), ObjectHandle>,
     /// Every read tool made for a task, revoked when the task ends.
     read_tools: BTreeMap<String, Vec<ReadTool>>,
     routines: BTreeMap<String, TaskRoutine>,
@@ -187,6 +193,9 @@ impl TwizzlerAuthority {
             verifying_key,
             broker_ctx,
             broker_targets: 0,
+            agent_ctx: None,
+            mapped: BTreeMap::new(),
+            mapped_before: BTreeMap::new(),
             read_tools: BTreeMap::new(),
             routines: BTreeMap::new(),
             cap_ttl_secs,
@@ -333,6 +342,13 @@ impl TwizzlerAuthority {
         Ok((object, (CODE_OFFSET + blob_entry) as u64))
     }
 
+    /// Let the agent attach `context`, which a confined thread needs a capability
+    /// for.
+    fn let_agent_attach(&mut self, context: ObjID) -> Result<()> {
+        let Some(agent_ctx) = &mut self.agent_ctx else { return Ok(()) };
+        mint(&self.signing_key, agent_ctx, context, Protections::READ, Revoc::never(), Gate::default())
+    }
+
     /// The token for a tool: the right to enter `object` at `entry`, and nowhere
     /// else, minted into `context` (which must be GATED).
     fn mint_tool(&self, context: &mut SecCtx, object: ObjID, entry: u64) -> Result<()> {
@@ -355,6 +371,43 @@ impl TwizzlerAuthority {
 }
 
 impl Authority for TwizzlerAuthority {
+    fn confine(&mut self, own: &[OwnObject]) -> Result<u128> {
+        let mut context = self.new_sealed_context(SecCtxFlags::DENY_DEFAULTS)?;
+        for object in own {
+            let prots = if object.code {
+                Protections::READ | Protections::EXEC
+            } else {
+                Protections::READ | Protections::WRITE
+            };
+            context
+                .allow_defaults(ObjID::from(object.id), prots)
+                .map_err(|error| anyhow!("failed to build the agent's context: {error:?}"))?;
+        }
+        let id = context.id().raw();
+        self.agent_ctx = Some(context);
+        Ok(id)
+    }
+
+    fn address(&mut self, object: u128, access: Access) -> Result<usize> {
+        let key = (ObjID::from(object), access);
+        if let Some(handle) = self.mapped.get(&key).or_else(|| self.mapped_before.get(&key)) {
+            let address = handle.start() as usize;
+            let handle = handle.clone();
+            self.mapped.insert(key, handle);
+            return Ok(address);
+        }
+        let flags = match access {
+            Access::Read => MapFlags::READ,
+            Access::Write => MapFlags::READ | MapFlags::WRITE,
+            Access::Tool => MapFlags::READ | MapFlags::WRITE | MapFlags::EXEC,
+        };
+        let handle = twz_rt_map_object(key.0, flags)
+            .map_err(|error| anyhow!("failed to map {object:032x}: {error:?}"))?;
+        let address = handle.start() as usize;
+        self.mapped.insert(key, handle);
+        Ok(address)
+    }
+
     fn grant_read(&mut self, task: &str, files: &[(u128, u128)], listing: &[u8]) -> Result<(RoutineInfo, u128)> {
         let listing_tag = random_tag()?;
         let listing = self.sealed_file(listing, listing_tag, "the file listing")?;
@@ -380,8 +433,11 @@ impl Authority for TwizzlerAuthority {
         for &(file, _) in &targets {
             mint(&self.signing_key, &mut context, ObjID::from(file), Protections::READ, revoc, Gate::default())?;
         }
-        let info = RoutineInfo { object: object.raw(), context: context.id().raw(), entry };
+        let id = context.id();
+        let info = RoutineInfo { object: object.raw(), context: id.raw(), entry };
+        // Recorded first, so that the end of the task cleans it up even if this fails.
         self.read_tools.entry(task.to_string()).or_default().push(ReadTool { object, context, entry, listing });
+        self.let_agent_attach(id)?;
         Ok((info, listing.raw()))
     }
 
@@ -395,11 +451,13 @@ impl Authority for TwizzlerAuthority {
 
         let mut context = self.new_sealed_context(SecCtxFlags::GATED)?;
         self.mint_tool(&mut context, object, entry)?;
-        let info = RoutineInfo { object: object.raw(), context: context.id().raw(), entry };
+        let id = context.id();
+        let info = RoutineInfo { object: object.raw(), context: id.raw(), entry };
         self.routines.insert(
             task.to_string(),
             TaskRoutine { object, context, entry, entries: 0, writable: BTreeSet::new() },
         );
+        self.let_agent_attach(id)?;
         Ok(info)
     }
 
@@ -487,8 +545,15 @@ impl Authority for TwizzlerAuthority {
             // The routine object itself is dead once its context is revoked.
             let _ = sys_object_ctrl(r.object, ObjectControlCmd::Delete(DeleteFlags::empty()));
         }
+        self.mapped_before = std::mem::take(&mut self.mapped);
         let mut failures = Vec::new();
         for ctx in contexts {
+            // It can't be attached any more, but would take up room.
+            if let Some(agent_ctx) = &mut self.agent_ctx
+                && let Err(error) = agent_ctx.remove_target(ctx.id())
+            {
+                failures.push(format!("{:032x}: {error:?}", ctx.id().raw()));
+            }
             if let Err(error) = ctx.revoke() {
                 failures.push(format!("{:032x}: {error:?}", ctx.id().raw()));
             }

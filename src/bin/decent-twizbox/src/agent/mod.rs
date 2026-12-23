@@ -464,6 +464,10 @@ impl Agent {
         T: Send + 'static,
         F: FnOnce() -> Result<T> + Send + 'static,
     {
+        // Confined, so this is the only thread. The broker says it is thinking.
+        if tools::under_broker() {
+            return task();
+        }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(task());
