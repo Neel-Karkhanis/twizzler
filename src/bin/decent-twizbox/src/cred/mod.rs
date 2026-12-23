@@ -25,11 +25,12 @@
 //! | `max_uses`, `only_created_this_task` | the gated caveat routine (task state) |
 //! | make / delete | the gated caveat routine (pre-made slots + manifest) |
 //!
-//! Reads go straight to the kernel: the agent maps a file object and the
-//! fault-time check finds (or doesn't find) a READ cap in the task's
-//! `ReadCtx`. Writes, makes and deletes go through the caveat routine, which
-//! the agent can only enter at its gated entry, into the task's GATED
-//! `TaskCtx` -- the only context holding write caps for workspace objects.
+//! Everything goes through a gated tool, which the agent can only enter at its
+//! entry, and only with the GATED context attached that holds the token for it.
+//! Reads use the read tool made for the grant, whose `ReadCtx` holds the READ caps;
+//! writes, makes and deletes use the caveat routine, whose `TaskCtx` is the only
+//! context holding write caps for workspace objects. Neither set of caps works
+//! outside its tool.
 //!
 //! # Processes
 //!
@@ -52,9 +53,12 @@
 //! context every permission with no checks. So code that can issue raw
 //! syscalls -- not the tools the model drives, but real arbitrary code
 //! execution in the agent -- can currently switch off all of the enforcement
-//! above. `sys_sctx_attach` likewise has no authorization: a thread that learns
-//! a context's id can attach it. Both are upstream Twizzler prototype gaps,
-//! deliberately left for later; nothing here depends on them staying open.
+//! above. Likewise it can attach any context whose id it learns, as
+//! `sys_sctx_attach` only asks for READ on the context object, which default
+//! protections give. Nothing here depends on either staying possible.
+//!
+//! The kernel closes both for a thread in a `SecCtxFlags::DENY_DEFAULTS`
+//! context (see `src/bin/confine-test`). The agent doesn't run in one yet.
 
 pub mod authority;
 pub mod broker;

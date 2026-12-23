@@ -1,4 +1,5 @@
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use log::{error, trace};
 use twizzler_abi::{
@@ -6,7 +7,7 @@ use twizzler_abi::{
     object::{ObjID, Protections},
     syscall::MapFlags,
 };
-use twizzler_rt_abi::error::{NamingError, ObjectError};
+use twizzler_rt_abi::error::{NamingError, ObjectError, SecurityError};
 pub use twizzler_security::PermsInfo;
 use twizzler_security::{Cap, CtxMapItemType, SecCtxBase, SecCtxFlags, VerifyingKey};
 
@@ -29,6 +30,9 @@ struct SecCtxMgrInner {
     active: SecurityContextRef,
     //ObjID here refers to the security contexts ID
     inactive: BTreeMap<ObjID, SecurityContextRef>,
+    /// Set for good once the thread enters a `DENY_DEFAULTS` context, and inherited by threads it
+    /// spawns. See [`SecCtxMgr::switch_context`].
+    confined: bool,
 }
 
 /// Management of per-thread security context info.
@@ -36,12 +40,16 @@ pub struct SecCtxMgr {
     inner: Mutex<SecCtxMgrInner>,
     // Cache this here so we can access it quickly and without grabbing a mutex.
     active_id: Spinlock<ObjID>,
+    // Whether the active context is a `DENY_DEFAULTS` one. Cached for the same reason: it is
+    // checked on every syscall.
+    restricted: AtomicBool,
 }
 
 /// A single security context.
 pub struct SecurityContext {
     kobj: Option<KernelObject<SecCtxBase>>,
-    cache: Mutex<BTreeMap<ObjID, CachedPerms>>,
+    /// Keyed by target object and, for an entry through a gate, the offset entered at.
+    cache: Mutex<BTreeMap<(ObjID, Option<u64>), CachedPerms>>,
 }
 
 /// A cached lookup result, plus when it stops being valid: the earliest expiry
@@ -103,6 +111,19 @@ impl SecurityContext {
             .is_some_and(|flags| flags.contains(SecCtxFlags::REVOKED))
     }
 
+    /// Whether objects' default protections grant nothing in this context.
+    pub fn denies_defaults(&self) -> bool {
+        self.flags()
+            .is_some_and(|flags| flags.contains(SecCtxFlags::DENY_DEFAULTS))
+    }
+
+    /// Whether a confined thread may be in this context: ordinary contexts (and the null context)
+    /// carry ambient authority, so entering one would undo the confinement.
+    fn allowed_when_confined(&self) -> bool {
+        self.flags()
+            .is_some_and(|flags| flags.intersects(SecCtxFlags::DENY_DEFAULTS | SecCtxFlags::GATED))
+    }
+
     /// Drop every cached lookup result.
     pub fn clear_cache(&self) {
         self.cache.lock().clear();
@@ -112,8 +133,9 @@ impl SecurityContext {
     ///
     /// `gate_off` is `Some` only when a GATED context is being evaluated for an execute access
     /// from outside it (see [`SecCtxMgr::search_access`]): each capability must then admit that
-    /// offset through its gate. Such a lookup neither reads nor fills the cache, which is keyed
-    /// by target object alone and so cannot tell one offset from another.
+    /// offset through its gate. Those results are cached per offset, so that one token doesn't
+    /// open another gate, and only when they grant the entry: the offsets that do are bounded by
+    /// the capabilities, while a thread can try any number of others.
     pub fn lookup(
         &self,
         _id: ObjID,
@@ -129,7 +151,10 @@ impl SecurityContext {
         // a gated context is entered only through a capability's gate, so ambient execute access
         // never applies to it -- otherwise a thread would linger in it on any executable mapping
         // the object's own default protections already allow.
+        //
+        // a confining context ignores them altogether: only its capabilities grant anything.
         let default_prots = match flags {
+            Some(flags) if flags.contains(SecCtxFlags::DENY_DEFAULTS) => Protections::empty(),
             Some(flags) if flags.contains(SecCtxFlags::GATED) => default_prots & !Protections::EXEC,
             _ => default_prots,
         };
@@ -144,8 +169,7 @@ impl SecurityContext {
         }
 
         // check the cache to see if we already have something still valid
-        if gate_off.is_none()
-            && let Some(cache_entry) = self.cache.lock().get(&_id)
+        if let Some(cache_entry) = self.cache.lock().get(&(_id, gate_off))
             && cache_entry.is_valid()
         {
             return cache_entry.perms;
@@ -259,9 +283,9 @@ impl SecurityContext {
             // no mask for target object
             // final perms are granted_perms & global_mask
             granted_perms.provide &= base.global_mask;
-            if gate_off.is_none() {
+            if gate_off.is_none() || granted_perms.provide.contains(Protections::EXEC) {
                 self.cache.lock().insert(
-                    _id,
+                    (_id, gate_off),
                     CachedPerms {
                         perms: granted_perms,
                         expires,
@@ -275,9 +299,9 @@ impl SecurityContext {
         // granted_perms & permmask & (global_mask | override_mask)
         granted_perms.provide =
             granted_perms.provide & mask.permmask & (base.global_mask | mask.ovrmask);
-        if gate_off.is_none() {
+        if gate_off.is_none() || granted_perms.provide.contains(Protections::EXEC) {
             self.cache.lock().insert(
-                _id,
+                (_id, gate_off),
                 CachedPerms {
                     perms: granted_perms,
                     expires,
@@ -366,7 +390,13 @@ impl SecCtxMgr {
             .is_some_and(|flags| flags.contains(SecCtxFlags::GATED));
 
         // look through the other attached contexts to see if any of them match
-        for (_, ctx) in &self.inner.lock().inactive {
+        let inner = self.inner.lock();
+        for (_, ctx) in &inner.inactive {
+            // flags are read live, so re-check rather than rely on what was kept at entry.
+            if inner.confined && !ctx.allowed_when_confined() {
+                trace!("thread is confined, refusing to fall into an ordinary context.");
+                continue;
+            }
             // a revoked context is never a candidate, for any access.
             if ctx.is_revoked() {
                 trace!("REVOKED bit set, skipping context.");
@@ -406,12 +436,15 @@ impl SecCtxMgr {
     /// Build a new SctxMgr for user threads.
     pub fn new(ctx: SecurityContextRef) -> Self {
         let id = ctx.id();
+        let restricted = ctx.denies_defaults();
         Self {
             inner: Mutex::new(SecCtxMgrInner {
                 active: ctx,
                 inactive: Default::default(),
+                confined: restricted,
             }),
             active_id: Spinlock::new(id),
+            restricted: AtomicBool::new(restricted),
         }
     }
 
@@ -421,12 +454,36 @@ impl SecCtxMgr {
             inner: Mutex::new(SecCtxMgrInner {
                 active: Arc::new(SecurityContext::new(None)),
                 inactive: Default::default(),
+                confined: false,
             }),
             active_id: Spinlock::new(KERNEL_SCTX),
+            restricted: AtomicBool::new(false),
         }
     }
 
+    /// Whether this thread is currently in a `DENY_DEFAULTS` context, so that syscalls may do for
+    /// it only what its capabilities allow.
+    pub fn is_restricted(&self) -> bool {
+        self.restricted.load(Ordering::SeqCst)
+    }
+
+    /// Whether the active context has a capability giving at least `prots` on `id`. Default
+    /// protections don't count.
+    pub fn has_capability(&self, id: ObjID, prots: Protections) -> bool {
+        let perms = self.lookup(id, Protections::empty());
+        (perms.provide & !perms.restrict).contains(prots)
+    }
+
+    /// Whether this thread has entered a `DENY_DEFAULTS` context.
+    pub fn is_confined(&self) -> bool {
+        self.inner.lock().confined
+    }
+
     /// Switch to the specified context.
+    ///
+    /// Entering a `DENY_DEFAULTS` context confines the thread for good: every ordinary context it
+    /// had attached is dropped, the one it is leaving and the null context included. Otherwise it
+    /// could just switch back, or the fault-time search could find the access in one of them.
     pub fn switch_context(&self, id: ObjID) -> SwitchResult {
         if *self.active_id.lock() == id {
             current_memory_context().map(|mc| mc.switch_to(id));
@@ -439,6 +496,14 @@ impl SecCtxMgr {
         if inner.inactive.get(&id).is_some_and(|ctx| ctx.is_revoked()) {
             return SwitchResult::NotAttached;
         }
+        if inner.confined
+            && inner
+                .inactive
+                .get(&id)
+                .is_some_and(|ctx| !ctx.allowed_when_confined())
+        {
+            return SwitchResult::NotAttached;
+        }
 
         if let Some(mut ctx) = inner.inactive.remove(&id) {
             core::mem::swap(&mut ctx, &mut inner.active);
@@ -449,6 +514,22 @@ impl SecCtxMgr {
             if !ctx.is_revoked() {
                 inner.inactive.insert(ctx.id(), ctx);
             }
+            let restricted = inner.active.denies_defaults();
+            self.restricted.store(restricted, Ordering::SeqCst);
+            if restricted {
+                inner.confined = true;
+            }
+            // Dropped only after the lock is released.
+            let mut dropped = BTreeMap::new();
+            if inner.confined {
+                let (keep, ordinary) = core::mem::take(&mut inner.inactive)
+                    .into_iter()
+                    .partition(|(_, ctx)| ctx.allowed_when_confined());
+                inner.inactive = keep;
+                dropped = ordinary;
+            }
+            drop(inner);
+            drop(dropped);
             current_memory_context().map(|mc| mc.switch_to(id));
             SwitchResult::Switched
         } else {
@@ -463,10 +544,32 @@ impl SecCtxMgr {
         self.inner.lock().inactive.remove(&id).is_some()
     }
 
-    /// Attach a security context.
-    pub fn attach(&self, sctx: SecurityContextRef) -> twizzler_rt_abi::Result<()> {
+    /// Attach a security context. The thread needs READ on the context object, `default_prots`
+    /// being that object's default protections. In a `DENY_DEFAULTS` context those don't count, so
+    /// a confined thread can attach only what it was given a capability for -- not a context it
+    /// made itself -- and even then only one it may enter (see [`Self::switch_context`]).
+    pub fn attach(
+        &self,
+        sctx: SecurityContextRef,
+        default_prots: Protections,
+    ) -> twizzler_rt_abi::Result<()> {
+        let is_attached = |inner: &SecCtxMgrInner| {
+            inner.active.id() == sctx.id() || inner.inactive.contains_key(&sctx.id())
+        };
+        if is_attached(&self.inner.lock()) {
+            return Err(NamingError::AlreadyBound.into());
+        }
+        if self.active_id() != KERNEL_SCTX {
+            let perms = self.lookup(sctx.id(), default_prots);
+            if !(perms.provide & !perms.restrict).contains(Protections::READ) {
+                return Err(SecurityError::GateDenied.into());
+            }
+        }
         let mut inner = self.inner.lock();
-        if inner.active.id() == sctx.id() || inner.inactive.contains_key(&sctx.id()) {
+        if inner.confined && !sctx.allowed_when_confined() {
+            return Err(SecurityError::GateDenied.into());
+        }
+        if is_attached(&inner) {
             return Err(NamingError::AlreadyBound.into());
         }
         inner.inactive.insert(sctx.id(), sctx);
@@ -492,6 +595,7 @@ impl Clone for SecCtxMgr {
         Self {
             inner: Mutex::new(inner),
             active_id: Spinlock::new(active_id),
+            restricted: AtomicBool::new(self.is_restricted()),
         }
     }
 }

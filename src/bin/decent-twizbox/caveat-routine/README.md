@@ -1,15 +1,16 @@
 # caveat-routine
 
-The only code that can write a Twizbox workspace file. It runs inside each
-task's GATED security context and is entered only at its gate; the design is
-in `../src/cred/routine.rs`.
+The only code that can read or write a Twizbox workspace file. It runs inside a
+GATED security context and is entered only at its gate. Each task gets one copy
+for its writes and one per read grant, each in a context of its own; the design
+is in `../src/cred/routine.rs`.
 
 It is built separately, for bare `x86_64-unknown-none`, linked into a flat
 image based at 0 (`link.ld`: one `.text` section, entry first, no data, GOT
 or BSS), and extracted as raw bytes into `blob/`. `decent-twizbox` embeds
 `blob/caveat.blob` and `blob/entry_offset` with `include_bytes!`; while they
-are empty (the committed placeholders), the broker declines every write,
-make and delete with "caveat routine blob not built".
+are empty (the committed placeholders), the broker declines every read,
+write, make and delete with "caveat routine blob not built".
 
 ## Build
 

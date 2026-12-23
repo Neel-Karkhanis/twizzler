@@ -20,7 +20,13 @@ pub fn device_thread(device: DeviceWrapper<TwizzlerTransport>) {
                 eprintln!("device thread got {}", pp);
             }
             let handles = NETINFO.get().unwrap().handles.lock().unwrap();
+            // Every program has its own TCP stack on the one address, and a stack answers a segment
+            // for a port it doesn't know with a reset. So only the port's owner gets it.
+            let tcp_port = tcp_dst_port(buf);
             for (_, _, client) in handles.handles() {
+                if tcp_port.is_some_and(|port| !client.ports.lock().unwrap().contains_key(&port)) {
+                    continue;
+                }
                 let mut ep = client.ep.lock().unwrap();
                 let ctx = ep.transmit(Instant::now()).unwrap();
                 ctx.consume(buf.len(), |cbuf| cbuf.copy_from_slice(buf));
@@ -35,6 +41,15 @@ pub fn device_thread(device: DeviceWrapper<TwizzlerTransport>) {
             }
         }
     }
+}
+
+/// The destination port, if `frame` is an IPv4 TCP segment.
+fn tcp_dst_port(frame: &[u8]) -> Option<u16> {
+    if frame.get(12..14)? != [0x08, 0x00] || *frame.get(23)? != 6 {
+        return None;
+    }
+    let header = 14 + usize::from(frame.get(14)? & 0xf) * 4;
+    Some(u16::from_be_bytes([*frame.get(header + 2)?, *frame.get(header + 3)?]))
 }
 
 fn handle_work(

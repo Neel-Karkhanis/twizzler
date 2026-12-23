@@ -24,7 +24,7 @@ if "$READELF" -rW "$elf" | grep -q "Relocation section"; then
     "$READELF" -rW "$elf"; echo "FAIL: the image has relocations" >&2; exit 1
 fi
 # 2. Only one allocated section, .text (code + constants).
-sections=$("$READELF" -SW "$elf" | awk '$0 ~ /\] \./ && $0 ~ / A/ {print $2}' | sort -u | tr '\n' ' ')
+sections=$("$READELF" -SW "$elf" | sed 's/\[ */[/' | awk '$0 ~ /\] \./ && $0 ~ / A/ {print $2}' | sort -u | tr '\n' ' ')
 if [ "$sections" != ".text " ]; then
     echo "FAIL: allocated sections are [$sections], expected only .text" >&2; exit 1
 fi
@@ -34,8 +34,12 @@ if [ -z "$entry" ] || [ $((16#$entry)) -ne 0 ]; then
     echo "FAIL: caveat_entry is at 0x$entry, expected 0" >&2; exit 1
 fi
 # 4. No absolute addresses baked into the code (movabs of an address, or
-#    a 32-bit absolute memory operand) -- only RIP-relative.
-if "$OBJDUMP" -d --no-show-raw-insn -M intel "$elf" | grep -E "movabs|ptr \[0x" ; then
+#    a 32-bit absolute memory operand) -- only RIP-relative. The one exception
+#    is loading exactly RECORD_MAGIC, FILE_MAGIC or DELETED_MAGIC (src/main.rs),
+#    which are 64-bit constants, not addresses.
+magics='0x(74777a6272656364|74777a6266696c65|74777a6264656164)'
+if "$OBJDUMP" -d --no-show-raw-insn -M intel "$elf" | grep -E "movabs|ptr \[0x" \
+    | grep -vE "movabs[[:space:]]+r[a-z0-9]+, $magics\$"; then
     echo "FAIL: absolute addressing found (above)" >&2; exit 1
 fi
 

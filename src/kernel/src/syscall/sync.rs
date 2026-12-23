@@ -203,6 +203,7 @@ fn get_obj_and_offset(addr: VirtAddr) -> Result<(ObjectRef, usize, Option<*const
 }
 
 fn get_obj(reference: ThreadSyncReference) -> Result<(ObjectRef, usize, Option<*const u8>)> {
+    let to_virt = |addr: u64| VirtAddr::new(addr).map_err(|_| ArgumentError::InvalidAddress);
     Ok(match reference {
         ThreadSyncReference::ObjectRef(id, offset) => {
             let obj = match crate::obj::lookup_object(id, LookupFlags::empty()) {
@@ -212,10 +213,10 @@ fn get_obj(reference: ThreadSyncReference) -> Result<(ObjectRef, usize, Option<*
             (obj, offset, None)
         }
         ThreadSyncReference::Virtual(addr) => {
-            get_obj_and_offset(VirtAddr::new(addr as u64).unwrap())?
+            get_obj_and_offset(to_virt(addr as u64)?)?
         }
         ThreadSyncReference::Virtual32(addr) => {
-            get_obj_and_offset(VirtAddr::new(addr as u64).unwrap())?
+            get_obj_and_offset(to_virt(addr as u64)?)?
         }
     })
 }
@@ -382,7 +383,7 @@ pub fn sys_thread_sync(ops: &mut [ThreadSync], timeout: Option<&mut Duration>) -
         }
     }
 
-    if ops.len() > 1024 {
+    if ops.is_empty() || ops.len() > 1024 {
         return Err(TwzError::INVALID_ARGUMENT);
     }
 

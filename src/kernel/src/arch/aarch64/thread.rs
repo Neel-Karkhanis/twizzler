@@ -112,6 +112,8 @@ pub fn new_stack_top(stack_base: usize, stack_size: usize) -> VirtAddr {
 
 impl Thread {
     pub fn restore_upcall_frame(&self, frame: &UpcallFrame) {
+        self.fault_upcalls
+            .store(0, core::sync::atomic::Ordering::SeqCst);
         let res = self.secctx.switch_context(frame.prior_ctx);
         if matches!(res, crate::security::SwitchResult::NotAttached) {
             logln!("warning -- tried to restore thread to non-attached security context");

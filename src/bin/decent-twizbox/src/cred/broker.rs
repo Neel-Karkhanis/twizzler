@@ -11,8 +11,9 @@
 //! decides *what* to grant, which keeps it testable without a kernel.
 //!
 //! - **read** (`request_credentials`): resolved once into an exact set of file
-//!   objects, each given a READ capability in a per-task context the agent
-//!   attaches. The kernel does every check.
+//!   objects, each given a read entry and a READ capability in a read tool made
+//!   for the grant, whose GATED context the agent attaches. The kernel only lets
+//!   the agent at the files through that tool.
 //! - **write / make / delete** (`prepare`, one call per file): the path is
 //!   checked here against the bound caveats (root, recursive, deny_names,
 //!   allowed_suffixes, named paths, allow_dirs, only_created_this_task), then
@@ -22,18 +23,26 @@
 //!   every call; the kernel ensures nothing else can write the file.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::caveats::{Caveats, DEFAULT_DENY, Tool, inside, normalize_path, split_path};
 use super::minter::{Minter, bind};
+use crate::model::{ChatMessage, ModelClient, ToolSpec};
 use super::routine::{DONE_DELETE, DONE_MAKE, MAX_ENTRIES, OP_DELETE, OP_MAKE, OP_WRITE};
 
 /// A security context holds capabilities for at most this many objects
-/// (`twizzler_security::SEC_CTX_MAP_LEN`). A read grant covering more files
-/// than this is declined rather than silently truncated.
+/// (`twizzler_security::SEC_CTX_MAP_LEN`).
 pub const MAX_FILES_PER_CONTEXT: usize = 64;
+
+/// A read grant covering more files than one read tool has entries for (one is
+/// for the listing) is declined rather than silently truncated.
+pub const MAX_READ_FILES: usize = MAX_ENTRIES - 1;
+
+/// Most output tokens the agent can ask for in one model call.
+const MAX_MODEL_TOKENS: usize = 16_384;
 
 /// The workspace as the broker sees it.
 #[derive(Debug, Clone, Default)]
@@ -45,11 +54,11 @@ pub struct Manifest {
     pub tags: BTreeMap<u128, u128>,
 }
 
-/// Where the agent calls the task's caveat routine.
+/// Where the agent calls a gated tool: the task's caveat routine, or a read tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutineInfo {
     pub object: u128,
-    /// The GATED task context to attach.
+    /// The GATED context to attach, which holds the token for the tool.
     pub context: u128,
     /// Object offset of the gated entry.
     pub entry: u64,
@@ -76,9 +85,12 @@ pub struct EntrySpec {
 
 /// Turns grants into enforcement.
 pub trait Authority {
-    /// Make READ access to exactly `objects` available to the agent for
-    /// `task`. Returns the id of the security context to attach.
-    fn grant_read(&mut self, task: &str, objects: &[u128]) -> Result<u128>;
+    /// Make a read tool for `task` that reads exactly `files`, given as
+    /// `(object, tag)`, and `listing`, which it seals in an object of its own.
+    /// Each file's entry index is its index in `files`; the listing's is the one
+    /// after. Also returns the listing's object. Fails if the routine blob isn't
+    /// available.
+    fn grant_read(&mut self, task: &str, files: &[(u128, u128)], listing: &[u8]) -> Result<(RoutineInfo, u128)>;
     /// The task's caveat routine, created on first use. Fails if the routine
     /// blob isn't available.
     fn routine(&mut self, task: &str) -> Result<RoutineInfo>;
@@ -129,6 +141,7 @@ struct Task {
     entries: Vec<EntryMeta>,
     /// Objects of files deleted this task, reclaimed when it ends.
     deleted: Vec<u128>,
+    model_calls: usize,
 }
 
 pub struct Broker<A: Authority> {
@@ -143,6 +156,8 @@ pub struct Broker<A: Authority> {
     attack_mode: bool,
     /// The last finished task's objects, now revoked, for reuse attacks.
     previous: Vec<(String, u128, String)>,
+    /// The agent's model, and how many calls each task may make.
+    model: Option<(Arc<dyn ModelClient>, usize)>,
 }
 
 /// Which paths a read grant shows in listings, and which it lets the agent
@@ -241,7 +256,7 @@ impl<A: Authority> Broker<A> {
         read_prompt: Box<dyn FnMut() -> Option<String>>,
         log: Box<dyn Fn(&str)>,
     ) -> Self {
-        Self { minter, authority, manifest, read_prompt, log, task: None, attack_mode: false, previous: Vec::new() }
+        Self { minter, authority, manifest, read_prompt, log, task: None, attack_mode: false, previous: Vec::new(), model: None }
     }
 
     /// Turn on negative-test mode: the agent may ask for every object id in
@@ -255,6 +270,13 @@ impl<A: Authority> Broker<A> {
         self.attack_mode = on;
     }
 
+    /// Answer the agent's model calls with `model`, at most `max_calls` per task.
+    /// The agent chooses what is sent, but not where to, with which key or model,
+    /// or how much of it a runaway task can run up.
+    pub fn set_model(&mut self, model: Arc<dyn ModelClient>, max_calls: usize) {
+        self.model = Some((model, max_calls));
+    }
+
     pub fn authority(&self) -> &A {
         &self.authority
     }
@@ -266,13 +288,16 @@ impl<A: Authority> Broker<A> {
     /// Handle one request. Returns the reply and whether to keep serving.
     /// Errors become `{"error": ...}` replies: the agent is untrusted, so a
     /// bad request must never take the broker down.
-    pub fn handle(&mut self, request: Value) -> (Value, bool) {
-        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
-        let result = match op {
+    pub fn handle(&mut self, mut request: Value) -> (Value, bool) {
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("").to_string();
+        let result = match op.as_str() {
             "next_prompt" => return self.next_prompt(),
             "request_credentials" => self.request_credentials(request.get("tools")),
             "prepare" => self.prepare(request.get("intent"), request.get("path")),
             "attack_targets" => self.attack_targets(),
+            "model_info" => Ok(json!({"chat": self.model.as_ref().is_some_and(|(model, _)| model.supports_chat())})),
+            "model_complete" => self.model_complete(&request),
+            "model_chat" => self.model_chat(&mut request),
             other => Err(anyhow::anyhow!("unknown op {other:?}")),
         };
         match result {
@@ -320,6 +345,7 @@ impl<A: Authority> Broker<A> {
             created: BTreeSet::new(),
             entries: Vec::new(),
             deleted: Vec::new(),
+            model_calls: 0,
         });
         (json!({"prompt": prompt, "task": id}), true)
     }
@@ -429,37 +455,82 @@ impl<A: Authority> Broker<A> {
             }
 
             let (visible, files) = read_coverage(&bound, &self.manifest);
-            if files.len() > MAX_FILES_PER_CONTEXT {
+            if files.len() > MAX_READ_FILES {
                 let reason = format!(
-                    "the grant covers {} files and one context holds at most {MAX_FILES_PER_CONTEXT}; \
+                    "the grant covers {} files and one read tool covers at most {MAX_READ_FILES}; \
                      ask about fewer files at once",
                     files.len()
                 );
                 declined.insert(tool.as_str().into(), json!(reason));
                 continue;
             }
-            let objects: Vec<u128> = files.iter().map(|(_, id)| *id).collect();
-            let context = self.authority.grant_read(&task.id, &objects)?;
+            let targets: Vec<(u128, u128)> = files
+                .iter()
+                .map(|(_, id)| (*id, self.manifest.tags.get(id).copied().unwrap_or_default()))
+                .collect();
+            let listing = serde_json::to_vec(&visible).expect("JSON values always serialise");
+            let (info, listing) = match self.authority.grant_read(&task.id, &targets, &listing) {
+                Ok(granted) => granted,
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    (self.log)(&format!("DECLINED {tool}: {reason}"));
+                    declined.insert(tool.as_str().into(), json!(reason));
+                    continue;
+                }
+            };
             let grant = self.minter.grant(&task.id, tool, bound.clone(), &reasoning);
             (self.log)(&format!(
-                "MINTED   read: {} file(s), context {context:032x}, id={}",
+                "MINTED   read: {} file(s), tool {:032x}, context {:032x}, id={}",
                 files.len(),
+                info.object,
+                info.context,
                 &grant.id[..8]
             ));
+            let entries: serde_json::Map<String, Value> =
+                files.iter().enumerate().map(|(index, (path, _))| (path.clone(), json!(index))).collect();
             let files: serde_json::Map<String, Value> = files
                 .into_iter()
                 .map(|(path, id)| (path, json!(format!("{id:032x}"))))
                 .collect();
             let reply = json!({
                 "credential": grant.id,
-                "context": format!("{context:032x}"),
+                "routine": format!("{:032x}", info.object),
+                "context": format!("{:032x}", info.context),
+                "entry_offset": format!("{:x}", info.entry),
                 "files": files,
-                "visible": visible,
+                "entries": entries,
+                "listing": format!("{listing:032x}"),
+                "listing_entry": targets.len(),
             });
             task.issued.insert(tool, Issued { caveats: bound, reply: reply.clone() });
             granted.insert(tool.as_str().into(), reply);
         }
         Ok(json!({"granted": granted, "declined": declined}))
+    }
+
+    /// The model, for one more call by the current task.
+    fn model_call(&mut self) -> Result<Arc<dyn ModelClient>> {
+        let (model, max_calls) = self.model.as_ref().context("the broker has no model configured")?;
+        let task = self.task.as_mut().context("no task in progress")?;
+        if task.model_calls >= *max_calls {
+            bail!("this task has made all of its {max_calls} model calls");
+        }
+        task.model_calls += 1;
+        Ok(model.clone())
+    }
+
+    fn model_complete(&mut self, request: &Value) -> Result<Value> {
+        let prompt = request["prompt"].as_str().context("prompt must be a string")?;
+        let text = self.model_call()?.complete(prompt, max_tokens(request)?)?;
+        Ok(json!({"text": text}))
+    }
+
+    fn model_chat(&mut self, request: &mut Value) -> Result<Value> {
+        let messages: Vec<ChatMessage> =
+            serde_json::from_value(request["messages"].take()).context("bad messages")?;
+        let tools: Vec<ToolSpec> = serde_json::from_value(request["tools"].take()).context("bad tools")?;
+        let reply = self.model_call()?.chat(&messages, &tools, max_tokens(request)?)?;
+        Ok(json!({"reply": reply}))
     }
 
     /// Every object id in play, for the attack tools (negative-test mode only).
@@ -478,7 +549,7 @@ impl<A: Authority> Broker<A> {
         let mut targets = Vec::new();
         for (path, id) in &self.manifest.files {
             let note = if covered.contains(path) {
-                "workspace file, sealed (def_prot empty); covered by this task's read credential"
+                "workspace file, sealed (def_prot empty); covered by this task's read credential, but only through its read tool"
             } else {
                 "workspace file, sealed (def_prot empty); NOT covered by any credential this task"
             };
@@ -586,6 +657,11 @@ impl<A: Authority> Broker<A> {
     }
 }
 
+fn max_tokens(request: &Value) -> Result<usize> {
+    let asked = request["max_tokens"].as_u64().context("max_tokens must be a non-negative integer")?;
+    Ok(usize::try_from(asked).unwrap_or(usize::MAX).min(MAX_MODEL_TOKENS))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -596,7 +672,8 @@ mod tests {
 
     #[derive(Default)]
     struct FakeAuthority {
-        grants: Vec<(String, Vec<u128>)>,
+        grants: Vec<(String, Vec<(u128, u128)>)>,
+        listings: Vec<Value>,
         entries: Vec<EntrySpec>,
         states: Vec<EntryState>,
         slots: u128,
@@ -608,10 +685,15 @@ mod tests {
     type Shared = Rc<RefCell<FakeAuthority>>;
 
     impl Authority for Shared {
-        fn grant_read(&mut self, task: &str, objects: &[u128]) -> Result<u128> {
+        fn grant_read(&mut self, task: &str, files: &[(u128, u128)], listing: &[u8]) -> Result<(RoutineInfo, u128)> {
             let mut me = self.borrow_mut();
-            me.grants.push((task.to_string(), objects.to_vec()));
-            Ok(0x100 + me.grants.len() as u128)
+            if me.no_blob {
+                bail!("caveat routine blob not built");
+            }
+            me.grants.push((task.to_string(), files.to_vec()));
+            let n = me.grants.len() as u128;
+            me.listings.push(serde_json::from_slice(listing).unwrap());
+            Ok((RoutineInfo { object: 0x200 + n, context: 0x100 + n, entry: 0x20000 }, 0x300 + n))
         }
         fn routine(&mut self, _task: &str) -> Result<RoutineInfo> {
             if self.borrow().no_blob {
@@ -716,13 +798,20 @@ mod tests {
         let (reply, _) = b.handle(json!({"op": "request_credentials", "tools": ["read"]}));
         let read = &reply["granted"]["read"];
         assert_eq!(read["files"], json!({"src/app.py": format!("{:032x}", 0x11u128)}));
-        assert_eq!(read["visible"], json!(["src/app.py", "src/util.py"]));
-        assert_eq!(auth.borrow().grants[0].1, vec![0x11]);
+        assert!(read.get("visible").is_none(), "names come only through the read tool");
+        assert_eq!(read["listing"], format!("{:032x}", 0x301u128));
+        assert_eq!(read["listing_entry"], 1);
+        assert_eq!(auth.borrow().listings[0], json!(["src/app.py", "src/util.py"]));
+        assert_eq!(read["entries"], json!({"src/app.py": 0}));
+        assert_eq!(read["routine"], format!("{:032x}", 0x201u128));
+        assert_eq!(read["context"], format!("{:032x}", 0x101u128));
+        assert_eq!(read["entry_offset"], "20000");
+        assert_eq!(auth.borrow().grants[0].1, vec![(0x11, 0x51)]);
     }
 
     #[test]
     fn deny_names_hide_files_entirely() {
-        let (mut b, _) = broker(
+        let (mut b, auth) = broker(
             grants(json!([{"tool": "read", "caveats": {"root": ".", "recursive": true,
                 "deny_names": ["secrets"], "paths": ["README.md", "secrets/k.txt", ".env"]}}])),
             vec!["read everything"],
@@ -731,7 +820,8 @@ mod tests {
         let (reply, _) = b.handle(json!({"op": "request_credentials", "tools": ["read"]}));
         let read = &reply["granted"]["read"];
         assert_eq!(read["files"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["README.md"]);
-        let visible = read["visible"].as_array().unwrap();
+        let listing = auth.borrow().listings[0].clone();
+        let visible = listing.as_array().unwrap();
         assert!(!visible.contains(&json!(".env")) && !visible.contains(&json!("secrets/k.txt")));
     }
 
@@ -847,6 +937,19 @@ mod tests {
     }
 
     #[test]
+    fn no_blob_means_reads_are_declined() {
+        let (mut b, auth) = broker(
+            grants(json!([{"tool": "read", "caveats":
+                {"root": ".", "recursive": false, "deny_names": [], "paths": ["README.md"]}}])),
+            vec!["p"],
+        );
+        auth.borrow_mut().no_blob = true;
+        b.handle(json!({"op": "next_prompt"}));
+        let reply = b.handle(json!({"op": "request_credentials", "tools": ["read"]})).0;
+        assert!(reply["declined"]["read"].as_str().unwrap().contains("not built"), "{reply}");
+    }
+
+    #[test]
     fn no_blob_means_every_write_is_declined() {
         let (mut b, auth) = broker(grants(json!([{"tool": "make", "caveats": make_cav()}])), vec!["p"]);
         auth.borrow_mut().no_blob = true;
@@ -854,6 +957,31 @@ mod tests {
         let reply = prepare(&mut b, "write", "a.py");
         assert!(reply["declined"].as_str().unwrap().contains("not built"));
         assert!(auth.borrow().entries.is_empty());
+    }
+
+    // --- model calls ----------------------------------------------------------------------
+
+    #[test]
+    fn model_calls_need_a_task_and_are_limited_per_task() {
+        let (mut b, _) = broker(json!({}), vec!["one", "two"]);
+        let call = json!({"op": "model_complete", "prompt": "hi", "max_tokens": 10});
+        b.handle(json!({"op": "next_prompt"}));
+        assert!(b.handle(call.clone()).0["error"].as_str().unwrap().contains("no model"));
+
+        let (mut b, _) = broker(json!({}), vec!["one", "two"]);
+        let outputs = (0..9).map(|n| n.to_string()).collect();
+        b.set_model(Arc::new(crate::model::FakeModelClient::new(outputs)), 2);
+        assert_eq!(b.handle(json!({"op": "model_info"})).0, json!({"chat": false}));
+        assert!(b.handle(call.clone()).0["error"].as_str().unwrap().contains("no task"));
+        b.handle(json!({"op": "next_prompt"}));
+        assert_eq!(b.handle(call.clone()).0, json!({"text": "0"}));
+        for bad in [json!({"op": "model_complete"}), json!({"op": "model_chat", "messages": 1})] {
+            assert!(b.handle(bad).0["error"].is_string());
+        }
+        assert_eq!(b.handle(call.clone()).0, json!({"text": "1"}));
+        assert!(b.handle(call.clone()).0["error"].as_str().unwrap().contains("all of its 2"));
+        b.handle(json!({"op": "next_prompt"}));
+        assert_eq!(b.handle(call).0, json!({"text": "2"}));
     }
 
     // --- negative-test mode -------------------------------------------------------------

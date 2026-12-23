@@ -32,7 +32,7 @@ use crate::{
     },
     mutex::Mutex,
     obj::{
-        ObjectRef, PageNumber,
+        InvalidateMode, ObjectRef, PageNumber,
         copy::copy_range_to_shadow,
         pages::{Page, PageRef},
         range::{GetPageFlags, PageRangeTree, PageStatus},
@@ -182,7 +182,7 @@ impl MapRegion {
         cause: MemoryAccessKind,
         pfflags: PageFaultFlags,
         perms: PermsInfo,
-        default_prot: Protections,
+        kernel_only: bool,
         start_time: Instant,
         mapper: impl FnOnce(
             Option<&SharedPageTable>,
@@ -197,6 +197,23 @@ impl MapRegion {
         }
 
         let is_kern_obj = addr.is_kernel_object_memory();
+        // `perms.provide` already includes the object's default protections where the security
+        // context honours them, so they must not be added again here.
+        let provided = perms.provide & !perms.restrict;
+        let restrict_settings = |settings: MappingSettings| {
+            let mut flags = settings.flags();
+            if kernel_only {
+                flags.remove(MappingFlags::USER);
+            }
+            // Provided permissions, restricted by mapping.
+            MappingSettings::new(provided & settings.perms(), settings.cache(), flags)
+        };
+        // The shared page table is used by every context, with the region's full permissions, so
+        // only use it if this context is allowed all of them.
+        let shared_pt = self
+            .shared_pt
+            .as_ref()
+            .filter(|spt| !kernel_only && provided.contains(spt.settings.perms()));
         let mut fa = FrameAllocator::new(
             FrameAllocFlags::ZEROED | FrameAllocFlags::WAIT_OK,
             PHYS_LEVEL_LAYOUTS[0],
@@ -207,7 +224,7 @@ impl MapRegion {
             GetPageFlags::empty()
         };
 
-        if let Some(shared_pt) = &self.shared_pt
+        if let Some(shared_pt) = shared_pt
             && !is_kern_obj
         {
             log::debug!(
@@ -225,17 +242,12 @@ impl MapRegion {
         if let Some(shadow) = &self.shadow {
             if let Some(page) = shadow.get_page(page_number, get_page_flags) {
                 let settings = self.mapping_settings(true, is_kern_obj);
-                let settings = MappingSettings::new(
-                    // Provided permissions, restricted by mapping.
-                    (perms.provide | default_prot) & !perms.restrict & settings.perms(),
-                    settings.cache(),
-                    settings.flags(),
-                );
+                let settings = restrict_settings(settings);
                 check_settings(addr, &settings, cause)
                     .inspect_err(|_| logln!("on check_settings (shadow)"))?;
                 self.trace_fault(addr, ip, cause, pfflags, false, false, start_time);
                 return mapper(
-                    self.shared_pt.as_ref(),
+                    shared_pt,
                     PageNumber::from_address(addr),
                     ObjectPageProvider::new(heapless::Vec::<_, MAX_OPP_VEC>::from([(
                         page, settings,
@@ -250,6 +262,15 @@ impl MapRegion {
             self.object
                 .ensure_in_core(obj_page_tree, page_number, &mut used_pager);
 
+        // A write to a page shared copy-on-write gives the object a new page.
+        let shared_page = if cause == MemoryAccessKind::Write {
+            match obj_page_tree.try_get_page(page_number, GetPageFlags::empty()) {
+                PageStatus::Ready(page, true) => Some(page.physical_address()),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut status = obj_page_tree.get_page(page_number, get_page_flags, Some(&mut fa));
         log::trace!(
             "get_page for {} page {} got {:?}",
@@ -288,7 +309,7 @@ impl MapRegion {
                 cause,
                 pfflags,
                 perms,
-                default_prot,
+                kernel_only,
                 start_time,
                 mapper,
                 shared_mapper,
@@ -297,13 +318,15 @@ impl MapRegion {
 
         // Step 4: do the mapping. If the page isn't present by now, report data loss.
         if let PageStatus::Ready(page, shared) = status {
+            if shared_page.is_some_and(|old| old != page.physical_address()) {
+                // Other security contexts and address spaces may still map the old page. They
+                // would go on reading it and never see this write. The page tree is still locked,
+                // so none of them can fault the old page back in.
+                self.object
+                    .invalidate(page_number..page_number.offset(1), InvalidateMode::Full);
+            }
             let settings = self.mapping_settings(shared, is_kern_obj);
-            let settings = MappingSettings::new(
-                // Provided permissions, restricted by mapping.
-                (perms.provide | default_prot) & !perms.restrict & settings.perms(),
-                settings.cache(),
-                settings.flags(),
-            );
+            let settings = restrict_settings(settings);
             check_settings(addr, &settings, cause)?;
             if settings.perms().contains(Protections::WRITE) {
                 if self.object().use_pager() {
@@ -383,7 +406,7 @@ impl MapRegion {
                     aligned
                 );
                 let ret = mapper(
-                    self.shared_pt.as_ref(),
+                    shared_pt,
                     large_page_number,
                     ObjectPageProvider::new(heapless::Vec::from([(
                         page.adjust_down(large_diff),
@@ -420,7 +443,7 @@ impl MapRegion {
                 };
 
                 let ret = mapper(
-                    self.shared_pt.as_ref(),
+                    shared_pt,
                     PageNumber::from_address(addr),
                     provider,
                 );

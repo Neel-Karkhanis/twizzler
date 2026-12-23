@@ -344,6 +344,7 @@ impl Thread {
     /// generated to this thread after calling this function but before returning
     /// to userspace will cause the thread to immediately abort.
     pub fn restore_upcall_frame(&self, frame: &UpcallFrame) {
+        self.fault_upcalls.store(0, Ordering::SeqCst);
         if frame.ip() == 0 {
             logln!("warning -- tried to restore thread to 0 IP");
             crate::thread::exit(UPCALL_EXIT_CODE);
@@ -400,7 +401,13 @@ impl Thread {
             self.arch
                 .user_fs
                 .store(target.super_thread_ptr as u64, Ordering::SeqCst);
-            self.secctx.switch_context(target.super_ctx);
+            if matches!(
+                self.secctx.switch_context(target.super_ctx),
+                crate::security::SwitchResult::NotAttached
+            ) {
+                logln!("warning -- thread aborted: can't enter its supervisor context for an upcall");
+                crate::thread::exit(UPCALL_EXIT_CODE);
+            }
         }
     }
 

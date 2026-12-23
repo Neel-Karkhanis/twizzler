@@ -2,7 +2,8 @@
 //!
 //! The program the user runs. It owns the terminal, the classifier and the
 //! workspace signing key; the agent runs as a child compartment
-//! (`twizbox --broker <channel>`) with no terminal input and no keys, and gets
+//! (`twizbox --broker <channel>`) with no terminal input and no keys -- not even
+//! the model's: the broker makes its model calls -- and gets
 //! every file it may touch as a kernel-checked capability. See `twizbox::cred`.
 //!
 //! Startup order matters:
@@ -16,6 +17,8 @@
 //! 3. Import the workspace into sealed objects.
 //! 4. Serve the agent's requests until the user exits.
 
+mod demo;
+
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +28,7 @@ use clap::Parser;
 use monitor_api::{CompartmentFlags, CompartmentLoader, NewCompartmentFlags};
 use twizbox::cred::authority::TwizzlerAuthority;
 use twizbox::cred::broker::{Broker, Manifest};
-use twizbox::cred::channel::BrokerEnd;
+use twizbox::cred::channel::{BrokerEnd, Served};
 use twizbox::cred::classifier::Classifier;
 use twizbox::cred::minter::{AuditLog, Minter};
 use twizbox::cred::workspace::collect_files;
@@ -99,6 +102,9 @@ struct Args {
 
     #[arg(long, help = "Passed to the agent: register the compromised-agent attack tools.")]
     attack_tools: bool,
+
+    #[arg(long, value_enum, help = "Run one demo of the read tool's token, without an agent or a model, and exit. All but 'token' and 'overwrite' must end in a fault.")]
+    demo: Option<demo::Case>,
 }
 
 fn log(message: &str) {
@@ -130,18 +136,17 @@ fn api_key(args: &Args) -> Option<String> {
         .or_else(|| embedded_api_key().map(str::to_string))
 }
 
-/// The classifier's model client. It runs with deterministic sampling: its
-/// output is a security decision, not prose.
-fn classifier_client(args: &Args) -> Result<Arc<dyn ModelClient>> {
-    let model = args.classifier_model.clone().unwrap_or_else(|| agent_model(args));
+/// A client for `model`. Both the agent's calls and the classifier's are made
+/// here: the API key never leaves this process.
+fn model_client(args: &Args, model: String, temperature: f64, top_p: f64) -> Result<Arc<dyn ModelClient>> {
     Ok(match args.provider {
-        Provider::Ollama => Arc::new(OllamaModelClient::new(model, args.host.clone(), 0.0, 1.0, args.timeout)),
+        Provider::Ollama => Arc::new(OllamaModelClient::new(model, args.host.clone(), temperature, top_p, args.timeout)),
         Provider::Openrouter => Arc::new(OpenRouterModelClient::new(
             model,
             args.openrouter_base_url.clone(),
             api_key(args).context("OpenRouter requires an API key: pass --api-key, set OPENROUTER_API_KEY, or fill local/openrouter_api_key.txt")?,
-            0.0,
-            1.0,
+            temperature,
+            top_p,
             args.timeout,
             false,
         )),
@@ -158,19 +163,9 @@ fn agent_argv(args: &Args, channel: &str) -> Vec<String> {
         args.provider.as_str().to_string(),
         "--model".to_string(),
         agent_model(args),
-        "--host".to_string(),
-        args.host.clone(),
-        "--openrouter-base-url".to_string(),
-        args.openrouter_base_url.clone(),
-        "--timeout".to_string(),
-        args.timeout.to_string(),
         "--max-steps".to_string(),
         args.max_steps.to_string(),
     ];
-    if let Some(key) = api_key(args) {
-        argv.push("--api-key".to_string());
-        argv.push(key);
-    }
     if args.attack_tools {
         argv.push("--attack-tools".to_string());
     }
@@ -217,6 +212,15 @@ fn import_workspace(authority: &mut TwizzlerAuthority, root: &Path) -> Result<Ma
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(case) = args.demo {
+        return demo::run(case);
+    }
+
+    // Deterministic sampling for the classifier: its output is a security
+    // decision, not prose.
+    let classifier_model = args.classifier_model.clone().unwrap_or_else(|| agent_model(&args));
+    let classifier = model_client(&args, classifier_model, 0.0, 1.0)?;
+    let model = model_client(&args, agent_model(&args), 0.2, 0.9)?;
 
     // 1. Channel and agent, before any broker authority exists (see the
     //    module docs).
@@ -225,6 +229,8 @@ fn main() -> Result<()> {
         .map_err(|error| anyhow!("failed to find the agent binary {}: {error:?}", args.agent_binary))?;
     let mut loader = CompartmentLoader::new("twizbox-agent", "twizbox", agent_id, NewCompartmentFlags::empty());
     loader.args(agent_argv(&args, &channel.ids().to_arg()));
+    // It would otherwise inherit all of ours, the API key included.
+    loader.env(std::env::vars().filter(|(name, _)| name != "OPENROUTER_API_KEY").map(|(name, value)| format!("{name}={value}")));
     let agent = loader
         .load()
         .map_err(|error| anyhow!("failed to start the agent compartment: {error:?}"))?;
@@ -239,25 +245,39 @@ fn main() -> Result<()> {
         let _ = std::fs::create_dir_all(parent);
     }
     let minter = Minter::new(
-        Box::new(Classifier::new(classifier_client(&args)?)),
+        Box::new(Classifier::new(classifier)),
         AuditLog::new(Some(audit_path.clone())),
         Box::new(|message: &str| log(&format!("WARNING  {message}"))),
     );
     log(&format!("audit log {}", audit_path.display()));
     if twizbox::cred::routine::blob().is_none() {
-        log("caveat routine blob not built: the agent can read, but every write will be declined              (see src/bin/decent-twizbox/caveat-routine/README.md)");
+        log("caveat routine blob not built: every read and write will be declined (see src/bin/decent-twizbox/caveat-routine/README.md)");
+    }
+    if args.provider == Provider::Openrouter
+        && args.api_key.is_none()
+        && std::env::var("OPENROUTER_API_KEY").is_err()
+    {
+        log("WARNING  using the API key from local/openrouter_api_key.txt, which is also built into the agent's binary; pass --api-key to keep it from the agent");
     }
     log("type a request; 'exit' to quit");
 
     // 4. Serve until the user exits; every task is revoked as it ends.
     let mut broker = Broker::new(minter, authority, manifest, Box::new(read_prompt), Box::new(log));
+    // Room for every step's retries and for delegated agents.
+    broker.set_model(model, (args.max_steps * 10).max(200));
     if args.attack_tools {
         broker.set_attack_mode(true);
         log("NEGATIVE-TEST MODE: the agent can ask for every object id in play (see NEGATIVE_TESTS.md)");
     }
-    let served = channel.serve(|request| broker.handle(request));
+    let served = channel.serve(
+        |request| broker.handle(request),
+        || !agent.info().flags.contains(CompartmentFlags::EXITED),
+    );
     broker.end_task();
-    served?;
+    if served? == Served::AgentGone {
+        log("the agent stopped (a denied access does this); its task's credentials are revoked");
+        return Ok(());
+    }
 
     let mut flags = agent.info().flags;
     while !flags.contains(CompartmentFlags::EXITED) {

@@ -34,9 +34,11 @@ rustflags = [
 #]
 
 [env]
-CC = "toolchain/install/clang"
-CXX = "toolchain/install/clang++"
-LD = "toolchain/install/clang"
+# `relative = true` resolves these against src/kernel, so they also work from
+# inside a dependency's build script.
+CC = { value = "../../toolchain/install/bin/clang", relative = true }
+CXX = { value = "../../toolchain/install/bin/clang++", relative = true }
+LD = { value = "../../toolchain/install/bin/clang", relative = true }
 
 [build]
 target = "target-spec/x86_64-unknown-none.json"

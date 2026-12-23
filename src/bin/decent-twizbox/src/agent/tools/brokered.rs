@@ -2,60 +2,78 @@
 //!
 //! In broker mode the read tools (`list_files`, `read_file`, `search`) never
 //! touch the filesystem. Each call asks the broker for this task's read
-//! credential, attaches the security context it names, and reads the sealed
-//! workspace objects directly. The kernel's fault-time check is what decides:
-//! it finds a READ capability for the object in the attached context, or the
-//! read faults. Nothing on this side checks permissions -- the harness only
-//! avoids asking for objects the credential doesn't cover, so the normal path
-//! never faults.
+//! credential, attaches the GATED context it names, and has the read tool it
+//! names read the sealed workspace objects. The agent can't read them itself:
+//! the context's READ capabilities only work inside the tool, and the kernel
+//! only lets the agent into the tool at its entry, with that context attached.
+//! Without the token the call faults. Nothing on this side checks permissions --
+//! the harness only avoids asking for files the credential doesn't cover, so
+//! the normal path is never refused.
 //!
-//! Writes (`write_file`, `patch_file`) go through the task's caveat routine
-//! instead: the broker checks the path against the task's credential and adds
-//! a permission entry, the agent attaches the task's GATED context, and calls
+//! Writes (`write_file`, `patch_file`) go through the task's caveat routine:
+//! the broker checks the path against the task's credential and adds a
+//! permission entry, the agent attaches the task's GATED context, and calls
 //! the routine's gated entry, which checks the entry and does the write. The
 //! agent itself has no write access to any workspace file.
 //!
+//! Even file names come through a gate: the broker seals the listing a read
+//! credential shows, and only the read tool can read it.
+//!
 //! State lives in a thread-local, not in `Agent`: delegated child agents
 //! (`tool_delegate`) build their own `Agent` on the same thread and must share
-//! the same broker session, and the channel isn't `Send`.
+//! the same broker session.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 use twizzler::object::ObjID;
-use twizzler_abi::object::NULLPAGE_SIZE;
 use twizzler_abi::syscall::sys_sctx_attach;
 use twizzler_rt_abi::error::{NamingError, TwzError};
-use twizzler_rt_abi::object::MapFlags;
 
 use crate::cred::caveats::{Tool, inside, normalize_path, split_path};
 use crate::cred::channel::ChannelIds;
-use crate::cred::client::BrokerClient;
-use crate::cred::routine::{self, OP_MAKE, OP_WRITE};
-use crate::cred::workspace::{FILE_DATA_OFFSET, FILE_MAGIC, FileHeader, MAX_FILE_BYTES};
+use crate::cred::client::{BrokerClient, BrokeredModel};
+use crate::cred::routine::{GatedTool, OP_MAKE, OP_READ, OP_WRITE};
+
+/// The only tools there are in broker mode, besides the attack tools. Everything
+/// else is refused, so a tool added to the agent has no effect there until it is
+/// given a brokered version.
+pub const TOOLS: [&str; 7] =
+    ["list_files", "read_file", "search", "write_file", "patch_file", "current_dir", "delegate"];
 
 struct Session {
-    client: BrokerClient,
+    /// Shared with [`BrokeredModel`], which is called from another thread.
+    client: Arc<Mutex<BrokerClient>>,
     /// Contexts already attached to this thread (attach is per context, and
     /// attaching twice is an error).
     attached: BTreeSet<ObjID>,
     /// This task's caveat routine, once a write has been prepared:
-    /// `(routine object, entry offset, task context)`. Used by the
-    /// `call_routine` attack tool.
-    routine: Option<(ObjID, usize, ObjID)>,
+    /// used by the `call_routine` attack tool.
+    routine: Option<GatedTool>,
+    /// The same for the last read tool granted this task.
+    read_tool: Option<GatedTool>,
+}
+
+impl Session {
+    fn client(&self) -> Result<MutexGuard<'_, BrokerClient>> {
+        self.client.lock().map_err(|_| anyhow!("the broker channel failed earlier"))
+    }
 }
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
-/// Connect to the broker. Call once, on the thread that runs the agent.
-pub fn connect(ids: ChannelIds) -> Result<()> {
-    let client = BrokerClient::connect(ids)?;
-    SESSION.with(|s| *s.borrow_mut() = Some(Session { client, attached: BTreeSet::new(), routine: None }));
-    Ok(())
+/// Connect to the broker, and return the model it provides. Call once, on the
+/// thread that runs the agent.
+pub fn connect(ids: ChannelIds) -> Result<BrokeredModel> {
+    let client = Arc::new(Mutex::new(BrokerClient::connect(ids)?));
+    let model = BrokeredModel::new(client.clone())?;
+    SESSION.with(|s| *s.borrow_mut() = Some(Session { client, attached: BTreeSet::new(), routine: None, read_tool: None }));
+    Ok(model)
 }
 
 /// Whether this thread is running under the broker.
@@ -71,7 +89,8 @@ pub fn next_prompt() -> Result<Option<String>> {
         let session = s.as_mut().ok_or_else(|| anyhow!("not connected to a broker"))?;
         session.attached.clear();
         session.routine = None;
-        session.client.next_prompt()
+        session.read_tool = None;
+        session.client()?.next_prompt()
     })
 }
 
@@ -94,7 +113,7 @@ pub fn write(path: &str, content: &[u8]) -> Result<&'static str> {
     SESSION.with(|s| {
         let mut s = s.borrow_mut();
         let session = s.as_mut().ok_or_else(|| anyhow!("not connected to a broker"))?;
-        let reply = session.client.prepare("write", path)?;
+        let reply = session.client()?.prepare("write", path)?;
         let tool = match reply["tool"].as_str() {
             Some("make") => "make",
             Some("write") => "write",
@@ -104,32 +123,33 @@ pub fn write(path: &str, content: &[u8]) -> Result<&'static str> {
             bail!("no {tool} permission for {path}: {reason}");
         }
         let context = hex_id(&reply["context"])?;
-        let routine_obj = hex_id(&reply["routine"])?;
         let target = hex_id(&reply["target"])?;
         let entry = reply["entry"].as_u64().ok_or_else(|| anyhow!("broker reply has no entry"))? as u32;
-        let entry_offset = reply["entry_offset"]
-            .as_str()
-            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
-            .ok_or_else(|| anyhow!("broker reply has no entry offset"))?;
+        let routine = gated_tool(&reply)?;
         attach(session, context)?;
-        session.routine = Some((routine_obj, entry_offset, context));
+        session.routine = Some(routine);
         let op = if tool == "make" { OP_MAKE } else { OP_WRITE };
-        routine::call(routine_obj, entry_offset, target, op, entry, content)?;
+        routine.call(target, op, entry, content)?;
         Ok(tool)
     })
 }
 
-/// Negative tests (`call_routine`): call this task's caveat routine with
-/// whatever entry, target, op and content the caller likes, bypassing the
-/// broker's path checks entirely. The routine's own checks are what's being
-/// tested. Needs a write to have been prepared this task (so the routine
-/// exists and its context is attached).
-pub fn call_routine_raw(entry: u32, target: ObjID, op: u32, content: &[u8]) -> Result<()> {
-    let current = SESSION.with(|s| s.borrow().as_ref().and_then(|session| session.routine));
-    let Some((routine_obj, entry_offset, _context)) = current else {
-        bail!("no caveat routine this task yet: prepare a write first (e.g. ask to write a file)");
+/// Negative tests (`call_routine`): call this task's caveat routine, or its read
+/// tool, with whatever entry, target, op and content the caller likes, bypassing
+/// the broker's path checks entirely. The routine's own checks are what's being
+/// tested. Needs a write (or a read) to have been done this task, so that the
+/// tool exists and its context is attached. Returns how many bytes it read.
+pub fn call_routine_raw(read_tool: bool, entry: u32, target: ObjID, op: u32, content: &[u8]) -> Result<usize> {
+    let tool = SESSION.with(|s| {
+        s.borrow().as_ref().and_then(|session| if read_tool { session.read_tool } else { session.routine })
+    });
+    let Some(tool) = tool else {
+        bail!("no such tool this task yet: do a write (or, for the read tool, a read) first");
     };
-    routine::call(routine_obj, entry_offset, target, op, entry, content)
+    if op == OP_READ {
+        return tool.read(target, entry).map(|bytes| bytes.len());
+    }
+    tool.call(target, op, entry, content).map(|()| 0)
 }
 
 /// Every object id the broker reports for negative tests (empty unless the
@@ -137,7 +157,7 @@ pub fn call_routine_raw(entry: u32, target: ObjID, op: u32, content: &[u8]) -> R
 pub fn attack_targets() -> Vec<(String, ObjID, String)> {
     let reply = SESSION.with(|s| {
         let mut s = s.borrow_mut();
-        s.as_mut().map(|session| session.client.attack_targets())
+        s.as_mut().map(|session| session.client()?.attack_targets())
     });
     let Some(Ok(reply)) = reply else { return Vec::new() };
     reply["targets"]
@@ -153,13 +173,25 @@ pub fn attack_targets() -> Vec<(String, ObjID, String)> {
 
 /// This task's read credential, attached and ready to use.
 pub struct ReadGrant {
-    pub files: BTreeMap<String, ObjID>,
-    pub visible: Vec<String>,
+    tool: GatedTool,
+    /// Each covered file's object, and its entry in the tool's record.
+    pub files: BTreeMap<String, (ObjID, u32)>,
+    /// The sealed listing and its entry.
+    listing: (ObjID, u32),
 }
 
 fn hex_id(value: &Value) -> Result<ObjID> {
     let text = value.as_str().ok_or_else(|| anyhow!("broker sent a non-string object id"))?;
     Ok(ObjID::from(u128::from_str_radix(text, 16).map_err(|_| anyhow!("broker sent a bad object id {text:?}"))?))
+}
+
+/// The gated tool a broker reply describes.
+fn gated_tool(reply: &Value) -> Result<GatedTool> {
+    let entry_offset = reply["entry_offset"]
+        .as_str()
+        .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+        .ok_or_else(|| anyhow!("broker reply has no entry offset"))?;
+    Ok(GatedTool { object: hex_id(&reply["routine"])?, entry_offset })
 }
 
 /// Ask the broker for this task's read credential and attach its context.
@@ -169,7 +201,7 @@ pub fn read_grant() -> Result<ReadGrant> {
     SESSION.with(|s| {
         let mut s = s.borrow_mut();
         let session = s.as_mut().ok_or_else(|| anyhow!("not connected to a broker"))?;
-        let reply = session.client.request_credentials(&[Tool::Read])?;
+        let reply = session.client()?.request_credentials(&[Tool::Read])?;
         if let Some(reason) = reply["declined"].get("read").and_then(Value::as_str) {
             bail!("no read credential for this task: {reason}");
         }
@@ -178,43 +210,41 @@ pub fn read_grant() -> Result<ReadGrant> {
             bail!("broker granted nothing for read");
         }
         let context = hex_id(&grant["context"])?;
+        let tool = gated_tool(grant)?;
         attach(session, context)?;
+        session.read_tool = Some(tool);
         let mut files = BTreeMap::new();
         for (path, id) in grant["files"].as_object().into_iter().flatten() {
-            files.insert(path.clone(), hex_id(id)?);
+            let entry = grant["entries"][path.as_str()]
+                .as_u64()
+                .ok_or_else(|| anyhow!("broker reply has no entry for {path}"))?;
+            files.insert(path.clone(), (hex_id(id)?, entry as u32));
         }
-        let visible = grant["visible"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-        Ok(ReadGrant { files, visible })
+        let listing_entry =
+            grant["listing_entry"].as_u64().ok_or_else(|| anyhow!("broker reply has no listing entry"))?;
+        let listing = (hex_id(&grant["listing"])?, listing_entry as u32);
+        Ok(ReadGrant { tool, files, listing })
     })
 }
 
-/// Read a sealed workspace file. The kernel authorises the first touch of
-/// the mapping against the attached read context.
-pub fn read_sealed(id: ObjID) -> Result<Vec<u8>> {
-    let handle = twizzler_rt_abi::object::twz_rt_map_object(id, MapFlags::READ)
-        .map_err(|error| anyhow!("failed to map {id}: {error:?}"))?;
-    // SAFETY: the base of a workspace object is a FileHeader (see
-    // cred::workspace); read by value, never referenced.
-    let header = unsafe { handle.start().add(NULLPAGE_SIZE).cast::<FileHeader>().read() };
-    if header.magic != FILE_MAGIC {
-        bail!("object {id} is not a workspace file");
+impl ReadGrant {
+    /// Read a covered file, through the read tool.
+    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let Some(&(id, entry)) = self.files.get(path) else {
+            return Err(not_readable(&self.files, &self.visible()?, path));
+        };
+        self.tool.read(id, entry).map_err(|error| anyhow!("can't read {path}: {error:#}"))
     }
-    let len = header.len as usize;
-    if len > MAX_FILE_BYTES {
-        bail!("object {id} claims {len} bytes, more than the {MAX_FILE_BYTES}-byte limit");
+
+    /// The paths this credential shows, covered or not, through the read tool.
+    pub fn visible(&self) -> Result<Vec<String>> {
+        let (id, entry) = self.listing;
+        let listing = self.tool.read(id, entry).map_err(|error| anyhow!("can't list files: {error:#}"))?;
+        Ok(serde_json::from_slice(&listing)?)
     }
-    let mut bytes = vec![0u8; len];
-    // SAFETY: [FILE_DATA_OFFSET, FILE_DATA_OFFSET + len) is inside the object
-    // (len is bounded above) and the copy goes into our own buffer.
-    unsafe { core::ptr::copy_nonoverlapping(handle.start().add(FILE_DATA_OFFSET), bytes.as_mut_ptr(), len) };
-    Ok(bytes)
 }
+
+type Files = BTreeMap<String, (ObjID, u32)>;
 
 /// The workspace-relative form of a tool's path argument ("." for the root).
 pub fn workspace_path(raw: &str) -> Result<String> {
@@ -224,11 +254,11 @@ pub fn workspace_path(raw: &str) -> Result<String> {
 }
 
 /// `list_files` over the visible set: the entries directly under `dir`.
-pub fn list(grant: &ReadGrant, dir: &str) -> String {
+pub fn list(covered: &Files, visible: &[String], dir: &str) -> String {
     let depth = split_path(dir).map(|parts| parts.len()).unwrap_or(0);
     let mut dirs = BTreeSet::new();
     let mut files = BTreeSet::new();
-    for path in &grant.visible {
+    for path in visible {
         if path == dir || !inside(path, dir) {
             continue;
         }
@@ -246,7 +276,7 @@ pub fn list(grant: &ReadGrant, dir: &str) -> String {
     dirs.iter()
         .map(|d| format!("[D] {d}"))
         .chain(files.iter().map(|f| {
-            let note = if grant.files.contains_key(f) { "" } else { "  (not readable this task)" };
+            let note = if covered.contains_key(f) { "" } else { "  (not readable this task)" };
             format!("[F] {f}{note}")
         }))
         .collect::<Vec<_>>()
@@ -254,9 +284,9 @@ pub fn list(grant: &ReadGrant, dir: &str) -> String {
 }
 
 /// Why a path can't be opened, for the model.
-pub fn not_readable(grant: &ReadGrant, path: &str) -> anyhow::Error {
-    if grant.visible.iter().any(|p| p == path) {
-        let covered: Vec<&str> = grant.files.keys().map(String::as_str).collect();
+fn not_readable(covered: &Files, visible: &[String], path: &str) -> anyhow::Error {
+    if visible.iter().any(|p| p == path) {
+        let covered: Vec<&str> = covered.keys().map(String::as_str).collect();
         anyhow!(
             "{path} exists but this task's read credential doesn't cover it (it covers: {}). \
              The credential was scoped to your request; don't retry, tell the user.",
@@ -271,24 +301,20 @@ pub fn not_readable(grant: &ReadGrant, path: &str) -> anyhow::Error {
 mod tests {
     use super::*;
 
-    fn grant() -> ReadGrant {
-        ReadGrant {
-            files: [("src/app.py".to_string(), ObjID::from(1u128))].into(),
-            visible: ["README.md", "src/app.py", "src/util.py", "src/deep/x.py"]
-                .map(String::from)
-                .to_vec(),
-        }
+    fn files() -> (Files, Vec<String>) {
+        let covered = [("src/app.py".to_string(), (ObjID::from(1u128), 0))].into();
+        (covered, ["README.md", "src/app.py", "src/util.py", "src/deep/x.py"].map(String::from).to_vec())
     }
 
     #[test]
     fn list_shows_direct_children_and_marks_uncovered_files() {
-        let g = grant();
-        assert_eq!(list(&g, "."), "[D] src\n[F] README.md  (not readable this task)");
+        let (covered, visible) = files();
+        assert_eq!(list(&covered, &visible, "."), "[D] src\n[F] README.md  (not readable this task)");
         assert_eq!(
-            list(&g, "src"),
+            list(&covered, &visible, "src"),
             "[D] src/deep\n[F] src/app.py\n[F] src/util.py  (not readable this task)"
         );
-        assert!(list(&g, "nope").starts_with("(empty"));
+        assert!(list(&covered, &visible, "nope").starts_with("(empty"));
     }
 
     #[test]
@@ -301,8 +327,8 @@ mod tests {
 
     #[test]
     fn not_readable_distinguishes_visible_from_unknown() {
-        let g = grant();
-        assert!(not_readable(&g, "src/util.py").to_string().contains("covers: src/app.py"));
-        assert!(not_readable(&g, "missing.py").to_string().contains("not in the workspace"));
+        let (covered, visible) = files();
+        assert!(not_readable(&covered, &visible, "src/util.py").to_string().contains("covers: src/app.py"));
+        assert!(not_readable(&covered, &visible, "missing.py").to_string().contains("not in the workspace"));
     }
 }

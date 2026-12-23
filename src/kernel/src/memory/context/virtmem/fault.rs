@@ -3,7 +3,7 @@ use twizzler_abi::{
     syscall::MapFlags,
     upcall::{
         MemoryAccessKind, MemoryContextViolationInfo, ObjectMemoryError, ObjectMemoryFaultInfo,
-        SecurityViolationInfo, UpcallInfo,
+        SecurityViolationInfo, UPCALL_EXIT_CODE, UpcallInfo,
     },
 };
 
@@ -106,6 +106,10 @@ fn check_object_addr(
     Ok(())
 }
 
+/// Returns the permissions to map with, and whether the mapping must be reachable by the kernel
+/// only. The kernel may touch memory for a thread (e.g. through a syscall's pointer argument) that
+/// the thread's own context doesn't allow. The page then goes into that context's page tables, so
+/// unless it is kernel-only, the thread could go on to use it directly without ever faulting.
 fn check_security(
     ctx: &ContextRef,
     user_sctx: ObjID,
@@ -114,20 +118,39 @@ fn check_security(
     cause: MemoryAccessKind,
     ip: VirtAddr,
     default_prot: Protections,
-) -> Result<PermsInfo, UpcallInfo> {
-    if ip.is_kernel() || user_sctx.raw() == 0 {
-        return Ok(PermsInfo {
-            ctx: user_sctx,
-            provide: Protections::all(),
-            restrict: Protections::empty(),
-        });
+) -> Result<(PermsInfo, bool), UpcallInfo> {
+    let everything = PermsInfo {
+        ctx: user_sctx,
+        provide: Protections::all(),
+        restrict: Protections::empty(),
+    };
+    if user_sctx.raw() == 0 {
+        // A confined thread is never supposed to get here, as it has no null context to be in.
+        // Should that ever fail, this is what must not give it everything.
+        if !ip.is_kernel() && current_thread_ref().is_some_and(|ct| ct.secctx.is_confined()) {
+            return Err(UpcallInfo::SecurityViolation(SecurityViolationInfo {
+                address: addr.raw(),
+                access_kind: cause,
+            }));
+        }
+        return Ok((everything, false));
     }
-    let exec_info = get_map_region(ip, ctx, MemoryAccessKind::InstructionFetch, ip)?;
     let access_kind = match cause {
         MemoryAccessKind::Read => Protections::READ,
         MemoryAccessKind::Write => Protections::WRITE | Protections::READ,
         MemoryAccessKind::InstructionFetch => Protections::EXEC | Protections::READ,
     };
+    if ip.is_kernel() {
+        let Some(ct) = current_thread_ref() else {
+            return Ok((everything, false));
+        };
+        let perms = ct.secctx.lookup(id, default_prot);
+        if perms.provide & !perms.restrict & access_kind == access_kind {
+            return Ok((perms, false));
+        }
+        return Ok((everything, true));
+    }
+    let exec_info = get_map_region(ip, ctx, MemoryAccessKind::InstructionFetch, ip)?;
     let access_info = AccessInfo {
         target_id: id,
         access_kind,
@@ -138,7 +161,7 @@ fn check_security(
         let perms = ct.secctx.check_active_access(&access_info, default_prot);
 
         if perms.provide & !perms.restrict & access_kind == access_kind {
-            return Ok(perms);
+            return Ok((perms, false));
         }
         let perms = ct.secctx.search_access(&access_info, default_prot);
         if perms.provide & !perms.restrict & access_kind != access_kind {
@@ -147,14 +170,16 @@ fn check_security(
                 access_kind: cause,
             }))
         } else {
-            Ok(perms)
+            Ok((perms, false))
         }
     } else {
-        Ok(PermsInfo {
-            ctx: KERNEL_SCTX,
-            provide: Protections::all(),
-            restrict: Protections::empty(),
-        })
+        Ok((
+            PermsInfo {
+                ctx: KERNEL_SCTX,
+                ..everything
+            },
+            false,
+        ))
     }
 }
 
@@ -198,7 +223,7 @@ fn page_fault_to_region(
         */
     }
 
-    let perms = check_security(&ctx, sctx_id, id.clone(), addr, cause, ip, default_prot)?;
+    let (perms, kernel_only) = check_security(&ctx, sctx_id, id.clone(), addr, cause, ip, default_prot)?;
 
     // Do we need to switch contexts?
     if perms.ctx != sctx_id && !addr.is_kernel() {
@@ -271,7 +296,12 @@ fn page_fault_to_region(
                 shared_pt.map(cursor, &mut provider);
             } else {
                 ctx.with_arch(sctx_id, |arch| {
-                    if provider
+                    if !cursor.start().is_kernel() {
+                        // Mapping never replaces a present page, and would write into a shared
+                        // page table installed here. Either would leave this page with
+                        // permissions other than the ones just checked.
+                        arch.unmap(cursor);
+                    } else if provider
                         .peek()
                         .is_some_and(|p| p.settings.perms().contains(Protections::WRITE))
                         && arch.readmap(cursor, |x| x.count()) > 0
@@ -290,7 +320,7 @@ fn page_fault_to_region(
         cause,
         flags,
         perms,
-        default_prot,
+        kernel_only,
         start_time,
         mapper,
         shared_mapper,
@@ -346,6 +376,20 @@ pub fn page_fault(addr: VirtAddr, cause: MemoryAccessKind, flags: PageFaultFlags
         );
     }
     if let Err(upcall) = res {
-        current_thread_ref().unwrap().send_upcall(upcall);
+        let thread = current_thread_ref().unwrap();
+        if ip.is_kernel() {
+            // The kernel faulted on memory it was using for the thread, such as a bad pointer
+            // given to a syscall. An upcall only takes effect on return to user mode, and the
+            // faulting access can't be skipped to get there.
+            assert!(!thread.is_critical(), "kernel fault in critical section: {:?}", upcall);
+            log::warn!(
+                "killing thread {}: fault at {:?} while in the kernel for it: {:?}",
+                thread.objid(),
+                ip,
+                upcall
+            );
+            crate::thread::exit(UPCALL_EXIT_CODE);
+        }
+        thread.send_upcall(upcall);
     }
 }

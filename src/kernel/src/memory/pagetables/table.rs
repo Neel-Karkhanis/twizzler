@@ -225,7 +225,19 @@ impl Table {
                     level,
                 );
             } else if entry.is_present() && level != Self::last_level() {
-                if !entry.flags().contains(EntryFlags::SHARED_PAGE_TABLE) {
+                if entry.flags().contains(EntryFlags::SHARED_PAGE_TABLE) {
+                    // Detach the shared table from this one, leaving its contents and frame to
+                    // the other contexts using it. Leaving it attached would keep all of its
+                    // pages accessible here, e.g. after this context was revoked.
+                    self.update_entry(
+                        consist,
+                        idx,
+                        Entry::new_unused(),
+                        cursor.start(),
+                        false,
+                        level,
+                    );
+                } else {
                     let next_table = self.next_table_mut(idx).unwrap();
                     next_table.unmap(consist, cursor, Self::next_level(level));
                     if next_table.read_count() == 0 && level != Table::top_level() {

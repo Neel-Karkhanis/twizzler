@@ -19,13 +19,14 @@ pub use openrouter::OpenRouterModelClient;
 pub use fake::FakeModelClient;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// One message in a native chat/tool-calling conversation. Owned and
 /// `Clone` (no borrowed lifetimes) so `Agent`'s spinner wrapper can move a
 /// copy onto a background thread the same way it already does for the
 /// legacy flat-prompt `String`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
@@ -99,7 +100,7 @@ impl ChatMessage {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatRole {
     System,
     User,
@@ -122,7 +123,7 @@ impl ChatRole {
 /// `raw_arguments` failed to parse as a JSON object -- callers must
 /// surface that as an explicit error tool-result fed back to the model,
 /// never drop the call silently.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -132,7 +133,7 @@ pub struct ToolCall {
 
 /// A tool's JSON-Schema description, sent in the request's native `tools`
 /// array.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,
@@ -140,7 +141,7 @@ pub struct ToolSpec {
 }
 
 /// What the model returned from one `chat()` call.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChatReply {
     pub content: Option<String>,
     pub reasoning: Option<String>,

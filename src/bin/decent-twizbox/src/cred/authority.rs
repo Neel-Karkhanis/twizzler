@@ -19,20 +19,24 @@
 //!   key, a random identity tag in the header. Nobody can touch one without a
 //!   capability.
 //! - **Per-task contexts**, all revoked when the task ends:
-//!   - a `ReadCtx` per read grant, one READ cap per covered file;
+//!   - per read grant, a read tool (a routine object with a read-only record)
+//!     and a GATED `ReadCtx` holding the token to enter it, plus READ on each
+//!     covered file and on a sealed listing of the visible names -- usable only
+//!     from inside the tool;
 //!   - one GATED `TaskCtx` per task that writes, holding READ|WRITE|EXEC on the
 //!     task's routine object -- gated to exactly the routine's entry byte --
 //!     and READ|WRITE on each file a permission entry names. Every cap's
 //!     `accessor` is its own context, so a copied cap is worthless elsewhere.
-//! - **Per-task routine objects** (see `cred::routine`): the caveat-routine
-//!   blob plus that task's permission record and state, sealed.
+//! - **Per-task routine objects and read tools** (see `cred::routine`): the
+//!   caveat-routine blob plus a permission record and state, sealed.
 //!
 //! # Known gaps (deferred, see the null-context note in `cred/mod.rs`)
 //!
 //! `BrokerCtx` and the per-task contexts are protected from the agent only by
 //! the kernel's capability checks, which any thread can currently switch off
-//! by moving into the null context, and by `sys_sctx_attach` having no
-//! authorization (a thread that learns `BrokerCtx`'s id could attach it).
+//! by moving into the null context, and by `sys_sctx_attach` asking only for
+//! READ on the context object, which its default protections give everyone (a
+//! thread that learns `BrokerCtx`'s id could attach it).
 //! `BrokerCtx`'s id is never sent to the agent.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,7 +58,7 @@ use twizzler_security::{
 
 use super::broker::{Authority, EntrySpec, EntryState, MAX_FILES_PER_CONTEXT, RoutineInfo};
 use super::routine::{
-    self, CODE_OFFSET, ENTRIES_OFFSET, Entry, MAX_ENTRIES, RECORD_MAGIC, RECORD_OFFSET,
+    self, CODE_OFFSET, ENTRIES_OFFSET, Entry, MAX_ENTRIES, OP_READ, RECORD_MAGIC, RECORD_OFFSET,
     ROUTINE_MAGIC, RecordHeader, RoutineBase, STATE_OFFSET, State,
 };
 use super::workspace::{FILE_DATA_OFFSET, FileHeader, ImportFile, MAX_FILE_BYTES};
@@ -130,13 +134,22 @@ struct TaskRoutine {
     writable: BTreeSet<ObjID>,
 }
 
+/// One read grant: a tool that reads exactly the files it covers.
+struct ReadTool {
+    object: ObjID,
+    context: SecCtx,
+    entry: u64,
+    /// The names of the files the grant shows, sealed like a workspace file.
+    listing: ObjID,
+}
+
 pub struct TwizzlerAuthority {
     signing_key: SigningKey,
     verifying_key: ObjID,
     broker_ctx: SecCtx,
     broker_targets: usize,
-    /// Every read context made for a task, revoked when the task ends.
-    task_contexts: BTreeMap<String, Vec<SecCtx>>,
+    /// Every read tool made for a task, revoked when the task ends.
+    read_tools: BTreeMap<String, Vec<ReadTool>>,
     routines: BTreeMap<String, TaskRoutine>,
     /// Lifetime of each task capability, or 0 for caps that never expire
     /// (they are still revoked with their task).
@@ -174,7 +187,7 @@ impl TwizzlerAuthority {
             verifying_key,
             broker_ctx,
             broker_targets: 0,
-            task_contexts: BTreeMap::new(),
+            read_tools: BTreeMap::new(),
             routines: BTreeMap::new(),
             cap_ttl_secs,
         })
@@ -282,6 +295,57 @@ impl TwizzlerAuthority {
         Ok((self.sealed_file(&file.bytes, tag, &file.path)?, tag))
     }
 
+    /// A new sealed tool object: the caveat routine, with `entries` as its
+    /// record. Returns the object and the object offset of its entry.
+    fn new_tool_object(&self, entries: &[Entry]) -> Result<(ObjID, u64)> {
+        let (blob, blob_entry) = routine::blob().ok_or_else(|| {
+            anyhow!("the caveat routine blob is not built (see caveat-routine/README.md), so no file can be read or written")
+        })?;
+        if entries.len() > MAX_ENTRIES {
+            bail!("{} entries don't fit in a routine record ({MAX_ENTRIES})", entries.len());
+        }
+
+        // Stage: base, record, zeroed state and stack (fresh pages are zero),
+        // and the code at CODE_OFFSET.
+        let scratch = ObjectBuilder::<RoutineBase>::new(scratch_spec())
+            .build(RoutineBase { magic: ROUTINE_MAGIC })
+            .map_err(|error| anyhow!("failed to stage the routine: {error:?}"))?;
+        let header = scratch
+            .lea_mut(RECORD_OFFSET, core::mem::size_of::<RecordHeader>())
+            .ok_or_else(|| anyhow!("routine record out of bounds"))?;
+        let record = scratch
+            .lea_mut(ENTRIES_OFFSET, core::mem::size_of::<Entry>() * MAX_ENTRIES)
+            .ok_or_else(|| anyhow!("routine record out of bounds"))?;
+        let code = scratch
+            .lea_mut(CODE_OFFSET, blob.len())
+            .ok_or_else(|| anyhow!("routine code out of bounds"))?;
+        // SAFETY: all three ranges are inside the scratch object's own mapping,
+        // and `entries` fits in the record.
+        unsafe {
+            header
+                .cast::<RecordHeader>()
+                .write(RecordHeader { magic: RECORD_MAGIC, count: entries.len() as u32, _pad: 0 });
+            core::ptr::copy_nonoverlapping(entries.as_ptr(), record.cast::<Entry>(), entries.len());
+            core::ptr::copy_nonoverlapping(blob.as_ptr(), code, blob.len());
+        }
+        let len = CODE_OFFSET - NULLPAGE_SIZE + blob.len();
+        let object = create_from_scratch(scratch.id(), self.sealed_spec(Protections::empty()), len)?;
+        Ok((object, (CODE_OFFSET + blob_entry) as u64))
+    }
+
+    /// The token for a tool: the right to enter `object` at `entry`, and nowhere
+    /// else, minted into `context` (which must be GATED).
+    fn mint_tool(&self, context: &mut SecCtx, object: ObjID, entry: u64) -> Result<()> {
+        mint(
+            &self.signing_key,
+            context,
+            object,
+            Protections::READ | Protections::WRITE | Protections::EXEC,
+            self.expiry(),
+            Gate::new(entry, 1, 1),
+        )
+    }
+
     /// Map a routine object for the broker's own reads and writes (authorised
     /// by `BrokerCtx`'s cap on it).
     fn map_routine(object: ObjID) -> Result<Object<RoutineBase>> {
@@ -291,61 +355,46 @@ impl TwizzlerAuthority {
 }
 
 impl Authority for TwizzlerAuthority {
-    fn grant_read(&mut self, task: &str, objects: &[u128]) -> Result<u128> {
-        if objects.len() > MAX_FILES_PER_CONTEXT {
-            bail!("{} files exceed the {MAX_FILES_PER_CONTEXT}-object context limit", objects.len());
-        }
-        let mut ctx = self.new_sealed_context(SecCtxFlags::empty())?;
+    fn grant_read(&mut self, task: &str, files: &[(u128, u128)], listing: &[u8]) -> Result<(RoutineInfo, u128)> {
+        let listing_tag = random_tag()?;
+        let listing = self.sealed_file(listing, listing_tag, "the file listing")?;
+        let targets: Vec<(u128, u128)> =
+            files.iter().copied().chain([(listing.raw(), listing_tag)]).collect();
+        let entries: Vec<Entry> = targets
+            .iter()
+            .map(|(_, tag)| Entry {
+                tag_lo: *tag as u64,
+                tag_hi: (tag >> 64) as u64,
+                ops: OP_READ,
+                max_uses: 0,
+                max_bytes: MAX_FILE_BYTES as u64,
+                _reserved: [0; 2],
+            })
+            .collect();
+        // The record is complete from the start, so unlike the write routine's
+        // not even the broker needs access to this object.
+        let (object, entry) = self.new_tool_object(&entries)?;
+        let mut context = self.new_sealed_context(SecCtxFlags::GATED)?;
+        self.mint_tool(&mut context, object, entry)?;
         let revoc = self.expiry();
-        for &object in objects {
-            mint(&self.signing_key, &mut ctx, ObjID::from(object), Protections::READ, revoc, Gate::default())?;
+        for &(file, _) in &targets {
+            mint(&self.signing_key, &mut context, ObjID::from(file), Protections::READ, revoc, Gate::default())?;
         }
-        let id = ctx.id().raw();
-        self.task_contexts.entry(task.to_string()).or_default().push(ctx);
-        Ok(id)
+        let info = RoutineInfo { object: object.raw(), context: context.id().raw(), entry };
+        self.read_tools.entry(task.to_string()).or_default().push(ReadTool { object, context, entry, listing });
+        Ok((info, listing.raw()))
     }
 
     fn routine(&mut self, task: &str) -> Result<RoutineInfo> {
         if let Some(r) = self.routines.get(task) {
             return Ok(RoutineInfo { object: r.object.raw(), context: r.context.id().raw(), entry: r.entry });
         }
-        let (blob, blob_entry) = routine::blob().ok_or_else(|| {
-            anyhow!("the caveat routine blob is not built (see caveat-routine/README.md), so nothing can be written")
-        })?;
-
-        // Stage: base, empty record, zeroed state and stack (fresh pages are
-        // zero), and the code at CODE_OFFSET.
-        let scratch = ObjectBuilder::<RoutineBase>::new(scratch_spec())
-            .build(RoutineBase { magic: ROUTINE_MAGIC })
-            .map_err(|error| anyhow!("failed to stage the routine: {error:?}"))?;
-        let header = scratch
-            .lea_mut(RECORD_OFFSET, core::mem::size_of::<RecordHeader>())
-            .ok_or_else(|| anyhow!("routine record out of bounds"))?;
-        let code = scratch
-            .lea_mut(CODE_OFFSET, blob.len())
-            .ok_or_else(|| anyhow!("routine code out of bounds"))?;
-        // SAFETY: both ranges are inside the scratch object's own mapping.
-        unsafe {
-            header
-                .cast::<RecordHeader>()
-                .write(RecordHeader { magic: RECORD_MAGIC, count: 0, _pad: 0 });
-            core::ptr::copy_nonoverlapping(blob.as_ptr(), code, blob.len());
-        }
-        let len = CODE_OFFSET - NULLPAGE_SIZE + blob.len();
-        let object = create_from_scratch(scratch.id(), self.sealed_spec(Protections::empty()), len)?;
+        let (object, entry) = self.new_tool_object(&[])?;
         self.grant_to_broker(object)
             .map_err(|error| anyhow!("failed to authorise the broker on the routine: {error:?}"))?;
 
         let mut context = self.new_sealed_context(SecCtxFlags::GATED)?;
-        let entry = (CODE_OFFSET + blob_entry) as u64;
-        mint(
-            &self.signing_key,
-            &mut context,
-            object,
-            Protections::READ | Protections::WRITE | Protections::EXEC,
-            self.expiry(),
-            Gate::new(entry, 1, 1),
-        )?;
+        self.mint_tool(&mut context, object, entry)?;
         let info = RoutineInfo { object: object.raw(), context: context.id().raw(), entry };
         self.routines.insert(
             task.to_string(),
@@ -426,7 +475,13 @@ impl Authority for TwizzlerAuthority {
     }
 
     fn end_task(&mut self, task: &str) -> Result<()> {
-        let mut contexts = self.task_contexts.remove(task).unwrap_or_default();
+        let mut contexts = Vec::new();
+        for tool in self.read_tools.remove(task).unwrap_or_default() {
+            contexts.push(tool.context);
+            for object in [tool.object, tool.listing] {
+                let _ = sys_object_ctrl(object, ObjectControlCmd::Delete(DeleteFlags::empty()));
+            }
+        }
         if let Some(r) = self.routines.remove(task) {
             contexts.push(r.context);
             // The routine object itself is dead once its context is revoked.
@@ -451,11 +506,27 @@ impl Authority for TwizzlerAuthority {
 
     fn task_objects(&self, task: &str) -> Vec<(String, u128, String)> {
         let mut out = Vec::new();
-        for ctx in self.task_contexts.get(task).into_iter().flatten() {
+        for tool in self.read_tools.get(task).into_iter().flatten() {
             out.push((
                 "read context".to_string(),
-                ctx.id().raw(),
-                "holds a READ cap per file the read credential covers".to_string(),
+                tool.context.id().raw(),
+                "GATED: holds the token for the read tool, and READ per file the read credential covers"
+                    .to_string(),
+            ));
+            out.push((
+                "file listing".to_string(),
+                tool.listing.raw(),
+                "the visible file names, sealed; only readable through the read tool".to_string(),
+            ));
+            out.push((
+                "read tool".to_string(),
+                tool.object.raw(),
+                format!(
+                    "the caveat routine with a read-only record; the only gated entry is object \
+                     offset {:#x} (data-base offset {:#x})",
+                    tool.entry,
+                    tool.entry - NULLPAGE_SIZE as u64,
+                ),
             ));
         }
         if let Some(r) = self.routines.get(task) {

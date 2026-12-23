@@ -27,6 +27,12 @@
 //! into the file's header must match the entry's tag); `max_bytes`;
 //! `max_uses`; and one caller at a time (a lock in `State`).
 //!
+//! **Reading** works the same way, through a separate read tool: another object
+//! holding the same code, and another GATED context. Its record has one read-only
+//! entry per file the read credential covers, and its context has only READ on
+//! those files. Each context holds the token for its own tool and no other, so
+//! having one tool says nothing about the other, and either can be revoked alone.
+//!
 //! Path policy (root, recursive, deny_names, allowed_suffixes, named paths,
 //! allow_dirs, only_created_this_task) is enforced by the broker before it
 //! adds an entry -- trusted code either way, and the routine stays small
@@ -64,8 +70,10 @@ pub const MAX_ENTRIES: usize = 62;
 pub const OP_WRITE: u32 = 1;
 pub const OP_MAKE: u32 = 2;
 pub const OP_DELETE: u32 = 4;
+pub const OP_READ: u32 = 8;
 
-/// Return codes.
+/// Return codes: the low 8 bits. A successful read returns the file's length above
+/// them.
 pub const ST_OK: u64 = 0;
 pub const ST_BUSY: u64 = 1;
 pub const ST_BAD_RECORD: u64 = 2;
@@ -150,23 +158,24 @@ const _: () = assert!(core::mem::size_of::<Entry>() == 48);
 const _: () = assert!(ENTRIES_OFFSET + MAX_ENTRIES * 48 <= STATE_OFFSET);
 const _: () = assert!(STATE_OFFSET + core::mem::size_of::<State>() <= STACK_BOTTOM);
 
-/// What the agent hands the routine (a pointer to this, in its own memory).
+/// What the agent hands the routine (a pointer to this, in its own memory). For a
+/// read, `data` and `len` are the buffer to fill.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct Request {
     pub op: u32,
     pub entry: u32,
     pub len: u64,
-    pub data: *const u8,
+    pub data: *mut u8,
     /// The target file object's mapping start (slot-aligned).
     pub target: *mut u8,
 }
 
-type CaveatEntry = unsafe extern "C" fn(request: *const Request) -> u64;
+pub type CaveatEntry = unsafe extern "C" fn(request: *const Request) -> u64;
 
 /// The caveat-routine blob and its entry offset, built separately (see
 /// `caveat-routine/README.md`) and embedded here. An empty blob means it
-/// hasn't been built yet; the broker then declines every write.
+/// hasn't been built yet; the broker then declines every read and write.
 const BLOB: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/caveat-routine/blob/caveat.blob"));
 const ENTRY: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/caveat-routine/blob/entry_offset"));
 
@@ -183,47 +192,69 @@ pub fn blob() -> Option<(&'static [u8], usize)> {
     (offset < BLOB.len()).then_some((BLOB, offset))
 }
 
-/// Run one operation through the routine. `routine_entry` is the object
-/// offset of the gated entry (`CODE_OFFSET` + the blob's entry offset), as
-/// the broker reports it. The task context must already be attached.
-pub fn call(
-    routine: ObjID,
-    routine_entry: usize,
-    target: ObjID,
-    op: u32,
-    entry: u32,
-    data: &[u8],
-) -> Result<()> {
-    if data.len() > MAX_FILE_BYTES {
-        bail!("content is {} bytes, more than the {MAX_FILE_BYTES}-byte limit", data.len());
+/// Where a gated tool is, as the broker reports it: its object, and the object
+/// offset of its entry (`CODE_OFFSET` + the blob's entry offset). The context
+/// holding the token for it must already be attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatedTool {
+    pub object: ObjID,
+    pub entry_offset: usize,
+}
+
+impl GatedTool {
+    /// Write, make or delete `target` with `data`.
+    pub fn call(&self, target: ObjID, op: u32, entry: u32, data: &[u8]) -> Result<()> {
+        // The routine only reads `data` for these.
+        self.enter(target, op, entry, data.as_ptr().cast_mut(), data.len()).map(|_| ())
     }
-    if routine_entry < CODE_OFFSET || routine_entry >= MAX_SIZE {
-        bail!("bad routine entry offset {routine_entry:#x}");
+
+    /// Read all of `target`.
+    pub fn read(&self, target: ObjID, entry: u32) -> Result<Vec<u8>> {
+        let mut bytes = vec![0u8; MAX_FILE_BYTES];
+        let len = self.enter(target, OP_READ, entry, bytes.as_mut_ptr(), bytes.len())?;
+        bytes.truncate(len);
+        bytes.shrink_to_fit();
+        Ok(bytes)
     }
-    let code = twizzler_rt_abi::object::twz_rt_map_object(routine, MapFlags::READ | MapFlags::EXEC)
+
+    fn enter(&self, target: ObjID, op: u32, entry: u32, data: *mut u8, len: usize) -> Result<usize> {
+        if len > MAX_FILE_BYTES {
+            bail!("content is {len} bytes, more than the {MAX_FILE_BYTES}-byte limit");
+        }
+        if self.entry_offset < CODE_OFFSET || self.entry_offset >= MAX_SIZE {
+            bail!("bad routine entry offset {:#x}", self.entry_offset);
+        }
+        let access = if op == OP_READ { MapFlags::READ } else { MapFlags::READ | MapFlags::WRITE };
+        // WRITE for the routine's own state and stack: the kernel limits what
+        // it can do to what the mapping allows, too.
+        let code = twizzler_rt_abi::object::twz_rt_map_object(
+            self.object,
+            MapFlags::READ | MapFlags::WRITE | MapFlags::EXEC,
+        )
         .map_err(|error| anyhow!("failed to map the caveat routine: {error:?}"))?;
-    let file = twizzler_rt_abi::object::twz_rt_map_object(target, MapFlags::READ | MapFlags::WRITE)
-        .map_err(|error| anyhow!("failed to map the target file: {error:?}"))?;
-    let request = Request {
-        op,
-        entry,
-        len: data.len() as u64,
-        data: data.as_ptr(),
-        target: file.start(),
-    };
-    // SAFETY: an indirect call to the routine's gated entry. The kernel
-    // authorises the instruction fetch (only at this exact offset, through
-    // the task context's gate) and everything the routine then touches; the
-    // routine reads `request` and `data`, which outlive the call, and writes
-    // only inside `file` and its own object.
-    let status = unsafe {
-        let entry_fn: CaveatEntry = core::mem::transmute(code.start().add(routine_entry));
-        entry_fn(&request)
-    };
-    drop(file);
-    drop(code);
-    if status != ST_OK {
-        bail!("caveat routine refused: {} (status {status})", status_message(status));
+        let file = twizzler_rt_abi::object::twz_rt_map_object(target, access)
+            .map_err(|error| anyhow!("failed to map the target file: {error:?}"))?;
+        let request = Request { op, entry, len: len as u64, data, target: file.start() };
+        // SAFETY: an indirect call to the routine's gated entry. The kernel
+        // authorises the instruction fetch (only at this exact offset, through
+        // the attached context's gate) and everything the routine then touches;
+        // the routine uses `request` and `data`, which outlive the call and are
+        // writable for a read, and otherwise writes only inside `file` and its
+        // own object.
+        let result = unsafe {
+            let entry_fn: CaveatEntry = core::mem::transmute(code.start().add(self.entry_offset));
+            entry_fn(&request)
+        };
+        drop(file);
+        drop(code);
+        let status = result & 0xff;
+        if status != ST_OK {
+            bail!("caveat routine refused: {} (status {status})", status_message(status));
+        }
+        let read = (result >> 8) as usize;
+        if read > len {
+            bail!("the caveat routine returned a bad length");
+        }
+        Ok(read)
     }
-    Ok(())
 }

@@ -14,6 +14,7 @@ use twizzler_rt_abi::{
 use twizzler_security::SecCtxFlags;
 
 use crate::{
+    memory::VirtAddr,
     processor::{
         mp::all_processors,
         sched::{SchedFlags, lookup_thread_repr, schedule},
@@ -52,6 +53,16 @@ pub fn thread_ctrl(cmd: ThreadControl, target: Option<ObjID>, arg: u64, arg2: u6
             let flags = ResumeFlags::from_bits_truncate(arg2);
             // TODO: verify args, check perms.
 
+            // As for SetActiveSctxId: a gated context can be resumed, but not entered this way.
+            if data.prior_ctx != current_thread_ref().unwrap().secctx.active_id()
+                && let Ok(ctx) = get_sctx(data.prior_ctx)
+                && ctx
+                    .flags()
+                    .is_some_and(|flags| flags.contains(SecCtxFlags::GATED))
+            {
+                return [1, TwzError::Security(SecurityError::GateDenied).raw()];
+            }
+
             current_thread_ref().unwrap().restore_upcall_frame(data);
 
             if flags.contains(ResumeFlags::SUSPEND) {
@@ -64,6 +75,10 @@ pub fn thread_ctrl(cmd: ThreadControl, target: Option<ObjID>, arg: u64, arg2: u6
             }
         }
         ThreadControl::SetTls => {
+            // Loading a non-canonical address would fault in the kernel.
+            if VirtAddr::new(arg).is_err() {
+                return [1, TwzError::INVALID_ARGUMENT.raw()];
+            }
             current_thread_ref().unwrap().set_tls(arg);
         }
         ThreadControl::Exit => {

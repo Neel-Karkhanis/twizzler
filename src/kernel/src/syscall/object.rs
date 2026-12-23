@@ -246,7 +246,8 @@ pub fn sys_unbind_handle(id: ObjID) {
     ah.vm_contexts.remove(&id).unwrap();
 }
 
-// Note: placeholder types
+/// Attach a context to the calling thread, if it is authorized to: see
+/// [`crate::security::SecCtxMgr::attach`].
 pub fn sys_sctx_attach(id: ObjID) -> Result<u32> {
     let sctx = get_sctx(id)?;
     // A revoked context is never usable again; attaching it would only re-expose page tables
@@ -255,10 +256,16 @@ pub fn sys_sctx_attach(id: ObjID) -> Result<u32> {
         return Err(ArgumentError::InvalidArgument.into());
     }
 
+    let (_, default_prot) = lookup_object(id, LookupFlags::empty())
+        .ok_or(ObjectError::NoSuchObject)?
+        .check_id();
+
     let current_thread = current_thread_ref().unwrap();
     let current_context = current_memory_context().unwrap();
-    current_context.register_sctx(sctx.id(), ArchContext::new());
-    current_thread.secctx.attach(sctx)?;
+    current_thread.secctx.attach(sctx, default_prot)?;
+    // The thread can't switch to the context before this returns, so its page tables needn't
+    // exist until now; a refused attach leaves nothing behind.
+    current_context.register_sctx(id, ArchContext::new());
 
     Ok(0)
 }

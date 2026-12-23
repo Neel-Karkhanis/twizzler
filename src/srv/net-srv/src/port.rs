@@ -37,23 +37,16 @@ impl PortAssignerInner {
     }
 
     pub fn get_ephemeral_port(&mut self) -> Option<u16> {
-        if self.unused.is_empty() {
-            if self.unused_start == EPHEMERAL_END {
-                return None;
-            }
+        // Fresh ports first: the other end may still have a connection open from a returned one.
+        while self.unused_start < EPHEMERAL_END {
             let port = self.unused_start;
             self.unused_start += 1;
-            if self.used.contains(&port) {
-                return self.get_ephemeral_port();
+            if self.allocate_port(port) {
+                return Some(port);
             }
-            self.used.insert(port);
-            self.unused.remove(&port);
-            Some(port)
-        } else {
-            let port = self.unused.iter().next().unwrap();
-            self.used.insert(*port);
-            Some(*port)
         }
+        let port = *self.unused.iter().next()?;
+        self.allocate_port(port).then_some(port)
     }
 }
 

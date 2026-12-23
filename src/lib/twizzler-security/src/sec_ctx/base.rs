@@ -75,6 +75,12 @@ bitflags::bitflags! {
         /// is never picked up by the fault-time search. `sys_sctx_revoke` then makes it immediate
         /// by detaching it from every thread and unmapping what was mapped through it.
         const REVOKED = 4;
+        /// Makes this `SecCtx` confining: objects' default protections grant nothing in it, so
+        /// only its capabilities give access. Entering it is one-way for the thread (and every
+        /// thread it spawns): the kernel drops all of the thread's ordinary contexts, including
+        /// the null context, and refuses to attach new ones. From then on the thread can only
+        /// move between this context and the `GATED` or `DENY_DEFAULTS` ones it already has.
+        const DENY_DEFAULTS = 8;
     }
 }
 

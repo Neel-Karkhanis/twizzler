@@ -277,9 +277,13 @@ fn build_model_client(args: &Args) -> Result<Arc<dyn ModelClient>> {
     }
 }
 
-fn build_agent(args: &Args, approval_policy: ApprovalPolicy, workspace: WorkspaceContext) -> Result<Agent> {
+fn build_agent(
+    args: &Args,
+    model: Arc<dyn ModelClient>,
+    approval_policy: ApprovalPolicy,
+    workspace: WorkspaceContext,
+) -> Result<Agent> {
     let store = SessionStore::new(workspace.repo_root.join(".twizbox").join("sessions"))?;
-    let model = build_model_client(args)?;
     let session_id = match args.resume.as_deref() {
         Some("latest") => store.latest()?,
         other => other.map(ToString::to_string),
@@ -309,10 +313,11 @@ fn build_agent(args: &Args, approval_policy: ApprovalPolicy, workspace: Workspac
 /// task's gated caveat routine (see `agent::tools::brokered`), so the y/n
 /// approval is replaced by those checks.
 fn run_brokered(args: &Args, ids: &str) -> Result<()> {
-    Agent::connect_broker(twizbox::cred::channel::ChannelIds::parse(ids)?)?;
+    // The broker makes the model calls, so there is no key here and no network.
+    let model = Agent::connect_broker(twizbox::cred::channel::ChannelIds::parse(ids)?)?;
     // Credentials replace the y/n approval: every write is checked by the
     // broker, the caveat routine and the kernel instead.
-    let mut agent = build_agent(args, ApprovalPolicy::Auto, WorkspaceContext::brokered(&args.cwd))?;
+    let mut agent = build_agent(args, Arc::new(model), ApprovalPolicy::Auto, WorkspaceContext::brokered(&args.cwd))?;
     println!(
         "{}",
         build_welcome(&agent, &resolved_model(args), args.provider.as_str())
@@ -375,6 +380,7 @@ fn main() -> Result<()> {
 
     let mut agent = build_agent(
         &args,
+        build_model_client(&args)?,
         ApprovalPolicy::parse(&args.approval)?,
         WorkspaceContext::build(&args.cwd),
     )?;

@@ -19,6 +19,7 @@ use twizzler_rt_abi::{
 };
 
 use self::{
+    access::user_access_ok,
     object::{sys_new_handle, sys_sctx_attach, sys_sctx_revoke, sys_unbind_handle},
     thread::thread_ctrl,
 };
@@ -36,6 +37,7 @@ use crate::{
     },
 };
 
+mod access;
 // TODO: move the handle stuff into its own file and make this private.
 pub mod object;
 /* TODO: move the requeue stuff into sched and make this private */
@@ -63,15 +65,45 @@ pub trait SyscallContext {
 }
 
 pub unsafe fn create_user_slice<'a, T>(ptr: u64, len: u64) -> Option<&'a mut [T]> {
-    /* TODO: verify pointers */
+    /* TODO: verify pointers for threads that aren't restricted, too */
+    unsafe { check_user_slice(ptr, len, Protections::READ | Protections::WRITE) }
+}
+
+/// Like [`create_user_slice`], but for memory the kernel only reads.
+unsafe fn create_user_slice_ro<'a, T>(ptr: u64, len: u64) -> Option<&'a [T]> {
+    unsafe { check_user_slice(ptr, len, Protections::READ).map(|s| &*s) }
+}
+
+unsafe fn check_user_slice<'a, T>(ptr: u64, len: u64, prots: Protections) -> Option<&'a mut [T]> {
+    if !user_access_ok::<T>(ptr, len, prots) {
+        return None;
+    }
+    if len == 0 && ptr == 0 {
+        return Some(&mut []);
+    }
     unsafe { Some(core::slice::from_raw_parts_mut(ptr as *mut T, len as usize)) }
 }
 
 unsafe fn create_user_ptr<'a, T>(ptr: u64) -> Option<&'a mut T> {
+    if !user_access_ok::<T>(ptr, 1, Protections::READ | Protections::WRITE) {
+        return None;
+    }
     unsafe { (ptr as *mut T).as_mut() }
 }
 
+/// Like [`create_user_ptr`], but for memory the kernel only reads.
+unsafe fn create_user_ptr_ro<'a, T>(ptr: u64) -> Option<&'a T> {
+    if !user_access_ok::<T>(ptr, 1, Protections::READ) {
+        return None;
+    }
+    unsafe { (ptr as *const T).as_ref() }
+}
+
 unsafe fn create_user_nullable_ptr<'a, T>(ptr: u64) -> Option<Option<&'a mut T>> {
+    // Everything passed this way is only read.
+    if ptr != 0 && !user_access_ok::<T>(ptr, 1, Protections::READ) {
+        return None;
+    }
     unsafe { Some((ptr as *mut T).as_mut()) }
 }
 
@@ -91,10 +123,10 @@ fn type_sys_object_create(
     tie_len: u64,
 ) -> Result<ObjID> {
     let srcs =
-        unsafe { create_user_slice(src_ptr, src_len) }.ok_or(ArgumentError::InvalidArgument)?;
+        unsafe { create_user_slice_ro(src_ptr, src_len) }.ok_or(ArgumentError::InvalidArgument)?;
     let ties =
-        unsafe { create_user_slice(tie_ptr, tie_len) }.ok_or(ArgumentError::InvalidArgument)?;
-    let create = unsafe { create_user_ptr(create) }.ok_or(ArgumentError::InvalidArgument)?;
+        unsafe { create_user_slice_ro(tie_ptr, tie_len) }.ok_or(ArgumentError::InvalidArgument)?;
+    let create = unsafe { create_user_ptr_ro(create) }.ok_or(ArgumentError::InvalidArgument)?;
     object::sys_object_create(create, srcs, ties)
 }
 
@@ -102,7 +134,7 @@ fn type_sys_thread_sync(ptr: u64, len: u64, timeoutptr: u64) -> Result<usize> {
     let slice = unsafe { create_user_slice(ptr, len) }.ok_or(ArgumentError::InvalidArgument)?;
     let timeout =
         unsafe { create_user_nullable_ptr(timeoutptr) }.ok_or(ArgumentError::InvalidArgument)?;
-    sync::sys_thread_sync(slice, timeout)
+    access::thread_sync(slice, timeout)
 }
 
 fn write_sysinfo(info: &mut SysInfo) {
@@ -177,7 +209,7 @@ fn type_read_clock_info(src: u64, info: u64, _flags: u64) -> Result<u64> {
         ClockSource::ID(_) => {
             let ticks = {
                 let clock_list = TICK_SOURCES.lock();
-                if src as usize > clock_list.len() {
+                if src as usize >= clock_list.len() {
                     return Err(ArgumentError::InvalidArgument.into());
                 }
                 clock_list[src as usize]
@@ -312,6 +344,15 @@ fn do_syscall_entry<T: SyscallContext + core::fmt::Debug>(context: &mut T) {
         context.num()
     );
     */
+    if let Err((code, val)) = access::check_syscall(context) {
+        log::debug!(
+            "refused {:?} to restricted thread {}",
+            Syscall::from(context.num()),
+            current_thread_ref().unwrap().objid()
+        );
+        context.set_return_values(code, val);
+        return;
+    }
     match context.num().into() {
         Syscall::ObjectUnmap => {
             let hi = context.arg0();
@@ -412,7 +453,7 @@ fn do_syscall_entry<T: SyscallContext + core::fmt::Debug>(context: &mut T) {
         }
         Syscall::Spawn => {
             let args = context.arg0();
-            let args = unsafe { create_user_ptr(args) };
+            let args = unsafe { create_user_ptr_ro(args) };
             if let Some(args) = args {
                 let result = thread::sys_spawn(args);
                 let (code, val) =
@@ -431,7 +472,7 @@ fn do_syscall_entry<T: SyscallContext + core::fmt::Debug>(context: &mut T) {
             let flags = MapFlags::from_bits(context.arg4::<u64>() as u32);
             let id = ObjID::from_parts([hi, lo]);
             let handle = context.arg5();
-            let handle = unsafe { create_user_ptr(handle) };
+            let handle = unsafe { create_user_ptr_ro(handle) };
             let result = if let Some(handle) = handle {
                 prot.map_or(Err(ArgumentError::InvalidArgument.into()), |prot| {
                     flags.map_or(Err(ArgumentError::InvalidArgument.into()), |flags| {

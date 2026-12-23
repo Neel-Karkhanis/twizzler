@@ -420,10 +420,22 @@ impl UserContext for VirtContext {
         let len = range.end.as_byte_offset() - start;
         let mut slots = self.regions.lock();
         for info in slots.object_mappings(obj) {
+            // The region's shared table would otherwise bring the old pages back as soon as a
+            // context faults on it again.
+            if !self.is_kernel
+                && let Some(shared_pt) = &info.shared_pt
+            {
+                shared_pt.unmap(info.mapping_cursor(start, len));
+            }
             let arches = self.secctx.lock();
             for arch in arches.values() {
                 match mode {
                     obj::InvalidateMode::Full => {
+                        arch.unmap(info.mapping_cursor(start, len));
+                    }
+                    // Changing the pages in place would reset them to the region's permissions,
+                    // not what each security context is allowed. Let them fault back in.
+                    obj::InvalidateMode::WriteProtect if !self.is_kernel => {
                         arch.unmap(info.mapping_cursor(start, len));
                     }
                     obj::InvalidateMode::WriteProtect => {

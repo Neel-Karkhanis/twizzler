@@ -609,7 +609,8 @@ fn compile(
     // add in a feature flags to be used in the kernel
     let cli_config = get_cli_configs(bc, other_options).unwrap();
     kernel_config.configure(0, false, None, false, false, false, &None, &[], &cli_config)?;
-    kernel_config.reload_rooted_at("src/kernel")?;
+    // Absolute, so `relative = true` paths in its [env] are absolute too.
+    kernel_config.reload_rooted_at(Path::new("src/kernel").canonicalize()?)?;
 
     Ok(Some(TwizzlerCompilation::try_new::<anyhow::Error>(
         static_config,

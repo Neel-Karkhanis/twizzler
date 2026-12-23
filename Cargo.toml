@@ -54,6 +54,7 @@ members = [
     "src/bin/sec",
     "src/bin/decent-twizbox",
     "src/bin/twizbox-broker",
+    "src/bin/confine-test",
 
     #"src/bin/etl_twizzler",
     #"src/bin/test-tiny-http",
@@ -149,7 +150,8 @@ initrd = [
     "crate:femto",
     "crate:net-test",
     "crate:twizbox",
-    "crate:twizbox-broker"
+    "crate:twizbox-broker",
+    "crate:confine-test"
 ]
 
 [workspace.metadata.third-party]

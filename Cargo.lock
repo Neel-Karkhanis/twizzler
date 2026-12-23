@@ -1078,6 +1078,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "confine-test"
+version = "0.1.0"
+dependencies = [
+ "twizzler",
+ "twizzler-abi",
+ "twizzler-rt-abi",
+ "twizzler-security",
+]
+
+[[package]]
 name = "console"
 version = "0.15.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7424,6 +7434,7 @@ dependencies = [
  "monitor-api",
  "twizbox",
  "twizzler",
+ "twizzler-abi",
  "twizzler-rt-abi",
 ]
 

@@ -50,6 +50,10 @@ pub mod time;
 
 pub use flags::{enter_kernel, exit_kernel};
 
+/// How many times a thread may fault without resuming from any of the upcalls before it is killed.
+/// Generous, as a handler is free to never resume (by unwinding, say).
+const MAX_FAULT_UPCALLS: u32 = 64;
+
 pub struct Thread {
     pub arch: crate::arch::thread::ArchThread,
     // TODO: determine how to order and pad these to minimize false sharing.
@@ -78,6 +82,8 @@ pub struct Thread {
     pub sample_expire: Spinlock<Option<u64>>,
     pub self_reference: UnsafeCell<*mut ThreadRef>,
     pub pending_message: AtomicU64,
+    /// Fault upcalls sent since the thread last resumed from one.
+    pub fault_upcalls: AtomicU32,
 }
 unsafe impl Send for Thread {}
 unsafe impl Sync for Thread {}
@@ -162,6 +168,7 @@ impl Thread {
             self_reference: UnsafeCell::new(core::ptr::null_mut()),
             sched: ThreadSched::default(),
             pending_message: AtomicU64::new(0),
+            fault_upcalls: AtomicU32::new(0),
         }
     }
 
@@ -321,6 +328,12 @@ impl Thread {
             panic!("tried to signal upcall in critical section");
         }
 
+        if self.secctx.is_restricted() && matches!(info, UpcallInfo::Mailbox(_)) {
+            // Delivering it means writing to wherever the thread points its stack, with the
+            // kernel's permissions rather than its own.
+            return;
+        }
+
         if info.number() != UpcallInfo::Mailbox(0).number() {
             log::warn!(
                 "upcall: {}: {:?}, RIP = {:x}, regs = {:?} ctx = {} thread = {}",
@@ -331,8 +344,17 @@ impl Thread {
                 self.secctx.active_id(),
                 self.objid(),
             );
-            //crate::panic::backtrace(true, None);
-            loop {}
+            if self.secctx.is_confined() {
+                // Its upcall handler is ordinary code it has no capability to run, so it could
+                // only fault again.
+                log::warn!("killing confined thread {} on a denied access", self.objid());
+                exit(UPCALL_EXIT_CODE);
+            }
+            // Its handler may be what is faulting.
+            if self.fault_upcalls.fetch_add(1, Ordering::SeqCst) >= MAX_FAULT_UPCALLS {
+                log::warn!("killing thread {}: it keeps faulting", self.objid());
+                exit(UPCALL_EXIT_CODE);
+            }
         }
 
         let Some(upcall_target) = *self.upcall_target.lock() else {

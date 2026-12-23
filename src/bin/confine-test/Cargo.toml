@@ -1,0 +1,13 @@
+[package]
+name = "confine-test"
+version = "0.1.0"
+edition = "2024"
+
+# Checks that a thread in a DENY_DEFAULTS security context can do only what its
+# capabilities allow. See src/main.rs; run it from the shell with no arguments.
+
+[dependencies]
+twizzler = { workspace = true }
+twizzler-abi = { path = "../../lib/twizzler-abi" }
+twizzler-rt-abi = "0.99"
+twizzler-security = { workspace = true, features = ["user"] }

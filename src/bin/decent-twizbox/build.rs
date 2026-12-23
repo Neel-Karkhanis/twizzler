@@ -12,7 +12,7 @@ use std::path::Path;
 
 fn main() {
     // The caveat-routine blob (see caveat-routine/README.md). Empty means "not
-    // built yet": the broker then declines every write, make and delete.
+    // built yet": the broker then declines every read, write, make and delete.
     for path in [
         "local/openrouter_api_key.txt",
         "local/default_model.txt",

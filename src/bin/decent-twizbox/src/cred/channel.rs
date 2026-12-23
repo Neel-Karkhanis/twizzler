@@ -18,20 +18,36 @@
 //! One request is outstanding at a time (the agent is synchronous), so one
 //! request slot and one reply slot are enough.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use twizzler::object::{ObjID, ObjectBuilder, RawObject};
 use twizzler_abi::object::NULLPAGE_SIZE;
-use twizzler_queue::{Queue, ReceiveFlags, SubmissionFlags};
+use twizzler_abi::syscall::{ThreadSync, sys_thread_sync};
+use twizzler_queue::{Queue, QueueError, ReceiveFlags, SubmissionFlags};
 use twizzler_rt_abi::object::{MapFlags, ObjectHandle};
 
 /// Largest JSON body either side will read or write.
-pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
+/// Model conversations are the large ones.
+pub const MAX_MESSAGE_BYTES: usize = 8 << 20;
 /// Object offsets of the two bodies in the buffer object (past the null page).
 pub const REQUEST_OFFSET: usize = NULLPAGE_SIZE;
 pub const REPLY_OFFSET: usize = REQUEST_OFFSET + MAX_MESSAGE_BYTES;
 
 const QUEUE_LEN: usize = 4;
+
+/// How often a broker waiting for a request checks that the agent still exists.
+const ALIVE_CHECK: Duration = Duration::from_millis(500);
+
+/// Why [`BrokerEnd::serve`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Served {
+    /// The handler asked to stop.
+    Done,
+    /// The agent is gone, so no request will ever come.
+    AgentGone,
+}
 
 /// What travels through the queue: the length of the JSON body now sitting in
 /// the buffer object.
@@ -132,17 +148,32 @@ impl BrokerEnd {
         self.ids
     }
 
-    /// Answer requests with `handle` until it returns `Ok(false)` ("stop after
-    /// this reply") or the queue fails. A request that can't be read gets an
+    /// Answer requests with `handle` until it returns `false` ("stop after this
+    /// reply"), `agent_alive` does while waiting for one, or the queue fails. A request that can't be read gets an
     /// error reply rather than ending the loop: the agent can always send
     /// garbage, and that alone must not take the broker down.
-    pub fn serve(&self, mut handle: impl FnMut(Value) -> (Value, bool)) -> Result<()> {
+    pub fn serve(
+        &self,
+        mut handle: impl FnMut(Value) -> (Value, bool),
+        agent_alive: impl Fn() -> bool,
+    ) -> Result<Served> {
         loop {
-            let (id, frame) = self
-                .endpoint
-                .queue
-                .receive(ReceiveFlags::empty())
-                .map_err(|error| anyhow!("channel receive failed: {error:?}"))?;
+            let (id, frame) = match self.endpoint.queue.receive(ReceiveFlags::NON_BLOCK) {
+                Ok(request) => request,
+                Err(QueueError::WouldBlock) => {
+                    if !agent_alive() {
+                        return Ok(Served::AgentGone);
+                    }
+                    // Timing out, or a request arriving first, are both fine:
+                    // either way the next pass finds out.
+                    let sleep = self.endpoint.queue.setup_read_sub_sleep();
+                    if !self.endpoint.queue.has_pending_submission() {
+                        let _ = sys_thread_sync(&mut [ThreadSync::new_sleep(sleep)], Some(ALIVE_CHECK));
+                    }
+                    continue;
+                }
+                Err(error) => bail!("channel receive failed: {error:?}"),
+            };
             let (reply, keep_going) = match self.endpoint.read_body(REQUEST_OFFSET, frame) {
                 Ok(request) => handle(request),
                 Err(error) => (serde_json::json!({"error": format!("{error:#}")}), true),
@@ -161,7 +192,7 @@ impl BrokerEnd {
                 .complete(id, frame, SubmissionFlags::empty())
                 .map_err(|error| anyhow!("channel reply failed: {error:?}"))?;
             if !keep_going {
-                return Ok(());
+                return Ok(Served::Done);
             }
         }
     }

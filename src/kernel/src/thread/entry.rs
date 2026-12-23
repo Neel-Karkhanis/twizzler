@@ -36,6 +36,14 @@ extern "C" fn user_new_start() {
 }
 
 pub fn start_new_user(args: ThreadSpawnArgs) -> twizzler_rt_abi::Result<ObjID> {
+    // The new thread uses these in the kernel, before it gets to user mode.
+    let stack_top = args.stack_base.checked_add(args.stack_size);
+    if VirtAddr::new(args.entry as u64).is_err()
+        || VirtAddr::new(args.tls as u64).is_err()
+        || !stack_top.is_some_and(|top| top >= 8 && VirtAddr::new(top as u64 - 8).is_ok())
+    {
+        return Err(ArgumentError::InvalidArgument.into());
+    }
     let mut thread = if let Some(handle) = args.vm_context_handle {
         let vmc = get_vmcontext_from_handle(handle).ok_or(ArgumentError::BadHandle)?;
         Thread::new(Some(vmc), Some(args), Priority::USER)

@@ -1,10 +1,12 @@
-//! The caveat routine: the only code that can write a workspace file.
+//! The caveat routine: the only code that can read or write a workspace file.
 //!
 //! Built as a flat, position-independent code blob (see README.md) and
 //! copied into a fresh routine object for each task. The agent enters it by
 //! calling `caveat_entry`, the one offset the task context's gate admits; the
 //! kernel then runs it in the task's GATED `TaskCtx`, which holds the write
-//! capabilities for exactly the files the broker permitted.
+//! capabilities for exactly the files the broker permitted. The read tool is the
+//! same code in an object and a GATED context of its own, which hold only read
+//! permissions, so the two can be granted and revoked separately.
 //!
 //! It never trusts a pointer for its own data: it finds its object (record,
 //! state, private stack) from its own instruction pointer, because objects
@@ -43,6 +45,7 @@ const MAX_FILE_BYTES: u64 = 1_000_000;
 const OP_WRITE: u32 = 1;
 const OP_MAKE: u32 = 2;
 const OP_DELETE: u32 = 4;
+const OP_READ: u32 = 8;
 
 const ST_OK: u64 = 0;
 const ST_BUSY: u64 = 1;
@@ -94,7 +97,8 @@ unsafe fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
 
 // --- entry ----------------------------------------------------------------------
 
-/// The gated entry. SysV: `rdi` = the request, return code in `rax`.
+/// The gated entry. SysV: `rdi` = the request, return code in `rax` (for a read,
+/// with the file's length above the low 8 bits).
 ///
 /// 1. `r12` = this object's slot base, from RIP.
 /// 2. Take the lock in `State` or return `ST_BUSY`: the private stack and the
@@ -179,7 +183,7 @@ extern "C" fn run(base: *mut u8, request: *const u8) -> u64 {
         let max_uses = rd32(e.add(20));
         let max_bytes = rd64(e.add(24));
 
-        if !(op == OP_WRITE || op == OP_MAKE || op == OP_DELETE) || ops & op == 0 {
+        if !(op == OP_WRITE || op == OP_MAKE || op == OP_DELETE || op == OP_READ) || ops & op == 0 {
             return ST_OP_NOT_ALLOWED;
         }
         // The target must be a whole object mapping (slot-aligned), not this
@@ -204,7 +208,22 @@ extern "C" fn run(base: *mut u8, request: *const u8) -> u64 {
             return ST_USED_UP;
         }
 
-        if op == OP_DELETE {
+        let mut result = ST_OK;
+        if op == OP_READ {
+            // Here `data` and `len` are the buffer to fill.
+            let file_len = rd64(header.add(8));
+            if file_len > max_bytes || file_len > MAX_FILE_BYTES || file_len > len {
+                return ST_TOO_LARGE;
+            }
+            // Never over this object: that would let the agent rewrite the
+            // record, the state or the private stack with a file's contents.
+            if overlaps_slot(data, file_len as usize, base as usize) {
+                return ST_BAD_TARGET;
+            }
+            copy_bytes(data as *mut u8, target.add(FILE_DATA_OFFSET), file_len as usize);
+            wr64(len_p, file_len);
+            result |= file_len << 8;
+        } else if op == OP_DELETE {
             wr64(header.add(8), 0);
             wr64(header, DELETED_MAGIC);
             wr64(len_p, 0);
@@ -223,7 +242,7 @@ extern "C" fn run(base: *mut u8, request: *const u8) -> u64 {
         }
         wr32(status_p, rd32(status_p) | op);
         wr32(uses_p, uses.wrapping_add(1));
-        ST_OK
+        result
     }
 }
 

@@ -42,10 +42,14 @@ fn inflight_mgr() -> &'static Mutex<InflightManager> {
 }
 
 pub fn lookup_object_and_wait(id: ObjID) -> Option<ObjectRef> {
+    let mut answered = false;
     loop {
         match crate::obj::lookup_object(id, LookupFlags::empty()) {
             crate::obj::LookupResult::Found(arc) => return Some(arc),
             crate::obj::LookupResult::WasDeleted => return None,
+            // The pager registers an object before completing the request for it, so it doesn't
+            // have this one (or failed to say). Asking again would loop forever.
+            _ if answered => return None,
             _ => {}
         }
 
@@ -69,7 +73,14 @@ pub fn lookup_object_and_wait(id: ObjID) -> Option<ObjectRef> {
         if let Some(guard) = mgr.setup_wait(&inflight, &thread) {
             drop(mgr);
             finish_blocking(guard);
-        };
+        } else {
+            drop(mgr);
+        }
+        // Still in flight if something else woke us.
+        answered = inflight_mgr()
+            .lock()
+            .with_request(&inflight.rk, |req| req.done())
+            .unwrap_or(true);
     }
 }
 

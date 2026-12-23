@@ -1,6 +1,12 @@
 # Tool Token Enforcement — Blueprint
 
-*decent-twizbox / twizzler `llm_harness` · agreed 2026-12-22 · status: **not built** ("don't build yet")*
+*decent-twizbox / twizzler `llm_harness` · agreed 2026-12-22 · status: **steps 1-4 built**, step 5 and confining the agent itself not*
+
+> **As built:** instead of one TaskCtx holding every token, each task gets one small `GATED`
+> context per tool, holding that tool's token and the permissions it works with. The kernel only
+> accepts a gate from inside the gated context itself, and this way a tool can be revoked alone.
+> The tools are the caveat routine (a position-independent blob), not `secgate` compartments:
+> `secgate` entry attaches the callee's ordinary context, which a confined thread may not do.
 
 > File:line references below were accurate on 2026-12-22. Re-verify before relying on them.
 
