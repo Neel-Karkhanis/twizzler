@@ -10,8 +10,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use anyhow::{Result, anyhow, bail};
 use twizbox::cred::authority::TwizzlerAuthority;
-use twizbox::cred::broker::{Access, Authority};
-use twizbox::cred::routine::{CaveatEntry, GatedTool, OP_READ, Request};
+use twizbox::cred::broker::{Access, Authority, EntrySpec};
+use twizbox::cred::routine::{CaveatEntry, GatedTool, OP_READ, OP_WRITE, Request};
 use twizbox::cred::workspace::ImportFile;
 use twizzler_abi::object::NULLPAGE_SIZE;
 use twizzler_abi::syscall::sys_sctx_attach;
@@ -19,6 +19,7 @@ use twizzler_rt_abi::object::ObjID;
 
 const TASK: &str = "demo";
 const TEXT: &[u8] = b"print(\"app\")\n";
+const NEW_TEXT: &[u8] = b"print(\"changed\")\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Case {
@@ -36,6 +37,9 @@ pub enum Case {
     Uncovered,
     /// With the token, have the tool write a file's contents over itself: refused.
     Overwrite,
+    /// With a token to write one file, write it (works), then use the same token on
+    /// another file: faults.
+    WriteOther,
 }
 
 /// What the broker tells the agent. Files are given by address; neither those nor
@@ -45,6 +49,11 @@ struct Granted {
     context: ObjID,
     covered: usize,
     uncovered: usize,
+    /// The task's write routine, whose only entry is for the covered file.
+    writer: GatedTool,
+    writer_context: ObjID,
+    covered_rw: usize,
+    uncovered_rw: usize,
 }
 
 pub fn run(case: Case) -> Result<()> {
@@ -53,7 +62,9 @@ pub fn run(case: Case) -> Result<()> {
     let broker = std::thread::spawn(move || broker(to_agent, wait_reading));
     let finish = move || broker.join().map_err(|_| anyhow!("the broker thread panicked"))?;
 
-    let Ok(Granted { tool, context, covered, uncovered }) = granted.recv() else {
+    let Ok(Granted { tool, context, covered, uncovered, writer, writer_context, covered_rw, uncovered_rw }) =
+        granted.recv()
+    else {
         finish()?;
         bail!("the broker thread granted nothing");
     };
@@ -85,6 +96,18 @@ pub fn run(case: Case) -> Result<()> {
             expect_text(&tool.read(covered, 0)?)?;
             println!("[demo] PASS: refused (status {status}), and the tool still works");
             return Ok(());
+        }
+        Case::WriteOther => {
+            sys_sctx_attach(writer_context)
+                .map_err(|error| anyhow!("failed to attach the write token's context: {error:?}"))?;
+            println!("[demo] write token for app.py attached");
+            writer.call(covered_rw, OP_WRITE, 0, NEW_TEXT)?;
+            if tool.read(covered, 0)? != NEW_TEXT {
+                bail!("FAIL: app.py doesn't hold what was written");
+            }
+            println!("[demo] wrote app.py with the token, and read it back");
+            println!("[demo] using the same token to write secret.txt, which must fault");
+            writer.call(uncovered_rw, OP_WRITE, 0, NEW_TEXT)?;
         }
         Case::NoToken => {
             println!("[demo] no token: reading app.py through the tool, which must fault");
@@ -121,9 +144,29 @@ fn broker(to_agent: Sender<Granted>, wait_reading: Receiver<()>) -> Result<()> {
     let (info, _) = authority.grant_read(TASK, &[(covered.raw(), tag)], b"[]")?;
     let tool =
         GatedTool { start: authority.address(info.object, Access::Tool)?, entry_offset: info.entry as usize };
+    let write_info = authority.routine(TASK)?;
+    authority.add_entry(
+        TASK,
+        EntrySpec { target: covered.raw(), tag, ops: OP_WRITE, max_uses: 0, max_bytes: 4096 },
+    )?;
+    let writer = GatedTool {
+        start: authority.address(write_info.object, Access::Tool)?,
+        entry_offset: write_info.entry as usize,
+    };
+    let covered_rw = authority.address(covered.raw(), Access::Write)?;
+    let uncovered_rw = authority.address(uncovered.raw(), Access::Write)?;
     let covered = authority.address(covered.raw(), Access::Read)?;
     let uncovered = authority.address(uncovered.raw(), Access::Read)?;
-    let _ = to_agent.send(Granted { tool, context: ObjID::from(info.context), covered, uncovered });
+    let _ = to_agent.send(Granted {
+        tool,
+        context: ObjID::from(info.context),
+        covered,
+        uncovered,
+        writer,
+        writer_context: ObjID::from(write_info.context),
+        covered_rw,
+        uncovered_rw,
+    });
     if wait_reading.recv().is_ok() {
         authority.end_task(TASK)?;
         println!("[demo] the task ended: its token is revoked");

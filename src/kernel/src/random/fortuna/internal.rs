@@ -79,5 +79,8 @@ impl Generator {
         }
         let mut new_key = [0; KEY_LENGTH];
         self.generate_blocks(&mut new_key);
+        // Without this the next request would reuse the same keystream, and so return nearly the
+        // same bytes.
+        self.key = new_key;
     }
 }

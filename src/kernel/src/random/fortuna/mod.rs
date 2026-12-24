@@ -79,11 +79,13 @@ impl Accumulator {
     pub fn try_fill_random_data(&mut self, out: &mut [u8]) -> Result<(), self::error::Error> {
         let now = Instant::now();
         let diff = now - self.last_reseed_timestamp;
-        self.last_reseed_timestamp = now;
 
         // reseeds should only be done every 100ms at most to prevent spamming events overwriting
-        // all pools
-        if self.pools[0].count() >= MIN_POOL_SIZE && diff < Duration::from_millis(100) {
+        // all pools. The first one must not wait.
+        if self.pools[0].count() >= MIN_POOL_SIZE
+            && (self.reseed_ct == 0 || diff >= Duration::from_millis(100))
+        {
+            self.last_reseed_timestamp = now;
             self.reseed_ct += 1;
             let mut all_pools = [0u8; (32 * POOL_COUNT)];
             let all_pools_iterator = all_pools.chunks_mut(32);

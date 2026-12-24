@@ -82,6 +82,7 @@ twizbox-broker --demo wrong-entry   # fault: the gate admits only the entry
 twizbox-broker --demo direct        # fault: reading the file without the tool
 twizbox-broker --demo uncovered     # fault: the tool has no READ on that file
 twizbox-broker --demo overwrite     # refused by the tool
+twizbox-broker --demo write-other   # writes app.py, then fault: same token, other file
 ```
 
 ## Confinement

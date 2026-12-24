@@ -108,7 +108,7 @@ struct Args {
     #[arg(long, help = "Passed to the agent: register the compromised-agent attack tools.")]
     attack_tools: bool,
 
-    #[arg(long, value_enum, help = "Run one demo of the read tool's token, without an agent or a model, and exit. All but 'token' and 'overwrite' must end in a fault.")]
+    #[arg(long, value_enum, help = "Run one demo of the tools' tokens, without an agent or a model, and exit. All but 'token' and 'overwrite' must end in a fault.")]
     demo: Option<demo::Case>,
 }
 

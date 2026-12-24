@@ -82,6 +82,16 @@ Answer with exactly one JSON object and nothing else, of the form \
 
 const MAX_TOKENS: usize = 1024;
 
+/// Said again where the fields are filled in: models tend to leave some out, `deny_names`
+/// above all, and then nothing is granted.
+const CAVEATS_HELP: &str = "\
+Exactly the fields of this tool, every one of them, even when a list is empty. \
+read: root, recursive, deny_names. \
+write: root, recursive, deny_names, allowed_suffixes, max_bytes. \
+make: root, recursive, deny_names, allowed_suffixes, max_bytes, allow_dirs. \
+delete: root, files_only, only_created_this_task. \
+Optional: paths (any tool), max_uses (make).";
+
 pub fn grant_tool() -> ToolSpec {
     let tools: Vec<&str> = Tool::ALL.iter().map(|t| t.as_str()).collect();
     ToolSpec {
@@ -97,7 +107,7 @@ pub fn grant_tool() -> ToolSpec {
                         "type": "object",
                         "properties": {
                             "tool": {"type": "string", "enum": tools},
-                            "caveats": {"type": "object"},
+                            "caveats": {"type": "object", "description": CAVEATS_HELP},
                         },
                         "required": ["tool", "caveats"],
                         "additionalProperties": false,

@@ -86,8 +86,13 @@ pub struct ImportFile {
 pub fn collect_files(root: &Path) -> Result<(Vec<ImportFile>, Vec<String>)> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    let root_len = root.components().count();
     let walker = WalkDir::new(root).follow_links(false).into_iter().filter_entry(|entry| {
-        !(entry.depth() > 0
+        // Some Twizzler directories (/tmp, for one) list "." and ".." as entries, which
+        // would be walked forever. `components` drops a ".", so its path comes up short.
+        let is_dot = entry.path().components().count() != root_len + entry.depth()
+            || (entry.depth() > 0 && entry.path().ends_with(".."));
+        !is_dot && !(entry.depth() > 0
             && entry.file_type().is_dir()
             && SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref()))
     });
