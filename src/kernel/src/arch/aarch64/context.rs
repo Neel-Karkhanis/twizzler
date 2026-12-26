@@ -112,18 +112,30 @@ impl ArchContext {
         );
     }
 
-    pub fn map(&self, cursor: MappingCursor, phys: &mut impl PhysAddrProvider) {
-        // decide if this goes into the global kernel mappings, or
-        // the local per-context mappings
-        let ops = if cursor.start().is_kernel() {
-            // upper half addresses go to TTBR1_EL1
+    /// Map kernel memory. The kernel's page tables are shared by every context, so this needs no
+    /// particular one. The only lock taken for them is the kernel mapper's spinlock, never a
+    /// sleeping mutex, so this may be called with spinlocks held (as heap growth does).
+    pub fn map_kernel(cursor: MappingCursor, phys: &mut impl PhysAddrProvider) {
+        assert!(cursor.start().is_kernel());
+        // upper half addresses go to TTBR1_EL1
+        let ops = {
             let mut mapper = kernel_mapper().0.lock();
             let consist = Consistency::new(mapper.root_address());
             mapper.map(cursor, phys, consist)
-        } else {
-            // lower half addresses go to TTBR0_EL1
-            self.inner.lock().map(cursor, phys)
         };
+        if let Err(ops) = ops {
+            ops.run_all();
+        }
+    }
+
+    pub fn map(&self, cursor: MappingCursor, phys: &mut impl PhysAddrProvider) {
+        // decide if this goes into the global kernel mappings, or
+        // the local per-context mappings
+        if cursor.start().is_kernel() {
+            return Self::map_kernel(cursor, phys);
+        }
+        // lower half addresses go to TTBR0_EL1
+        let ops = self.inner.lock().map(cursor, phys);
         if let Err(ops) = ops {
             ops.run_all();
         }

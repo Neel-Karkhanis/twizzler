@@ -94,13 +94,23 @@ impl ArchContext {
         }
     }
 
+    /// Map kernel memory. The kernel's page tables are shared by every context, so this needs no
+    /// particular one. The only lock taken for them is the kernel mapper's spinlock, never a
+    /// sleeping mutex, so this may be called with spinlocks held (as heap growth does).
+    pub fn map_kernel(cursor: MappingCursor, phys: &mut impl PhysAddrProvider) {
+        assert!(cursor.start().is_kernel());
+        let consist = Consistency::new_full_global();
+        let ops = kernel_mapper().lock().map(cursor, phys, consist);
+        if let Err(ops) = ops {
+            ops.run_all();
+        }
+    }
+
     pub fn map(&self, cursor: MappingCursor, phys: &mut impl PhysAddrProvider) {
-        let ops = if cursor.start().is_kernel() {
-            let consist = Consistency::new_full_global();
-            kernel_mapper().lock().map(cursor, phys, consist)
-        } else {
-            self.inner.lock().map(cursor, phys)
-        };
+        if cursor.start().is_kernel() {
+            return Self::map_kernel(cursor, phys);
+        }
+        let ops = self.inner.lock().map(cursor, phys);
         if let Err(ops) = ops {
             ops.run_all();
         }
@@ -173,9 +183,12 @@ impl ArchContextInner {
             .start_address(),
         );
 
-        let km = kernel_mapper().lock();
-        for idx in 256..512 {
-            mapper.set_top_level_table(idx, km.get_top_level_table(idx));
+        {
+            // Release this before allocating below: that may sleep, and heap growth spins on it.
+            let km = kernel_mapper().lock();
+            for idx in 256..512 {
+                mapper.set_top_level_table(idx, km.get_top_level_table(idx));
+            }
         }
         let frame = alloc_frame(
             FrameAllocFlags::ZEROED | FrameAllocFlags::KERNEL | FrameAllocFlags::WAIT_OK,

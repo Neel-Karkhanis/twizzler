@@ -592,7 +592,7 @@ impl Agent {
         let path = brokered::workspace_path(Self::required_str(args, "path")?)?;
         let old_text = Self::required_str(args, "old_text")?;
         let new_text = Self::required_str(args, "new_text")?;
-        let grant = brokered::read_grant()?;
+        let grant = brokered::read_grant(Some(&path))?;
         let text = String::from_utf8(self.brokered_read_bytes(&grant, &path)?)
             .map_err(|_| anyhow!("{path} is not UTF-8 text"))?;
         let count = text.matches(old_text).count();
@@ -606,7 +606,7 @@ impl Agent {
 
     fn brokered_list_files(&self, args: &Map<String, Value>) -> Result<String> {
         let dir = brokered::workspace_path(Self::str_arg(args, "path").unwrap_or("."))?;
-        let grant = brokered::read_grant()?;
+        let grant = brokered::read_grant(None)?;
         Ok(brokered::list(&grant.files, &grant.visible()?, &dir))
     }
 
@@ -628,7 +628,7 @@ impl Agent {
         let path = brokered::workspace_path(Self::required_str(args, "path")?)?;
         let start = Self::int_arg(args, "start", 1)?;
         let end = Self::int_arg(args, "end", 200)?;
-        let grant = brokered::read_grant()?;
+        let grant = brokered::read_grant(Some(&path))?;
         let bytes = self.brokered_read_bytes(&grant, &path)?;
         let text = String::from_utf8_lossy(&bytes);
         let body = text
@@ -649,7 +649,7 @@ impl Agent {
         let dir = brokered::workspace_path(Self::required_str(args, "path")?)?;
         let content_mode = matches!(Self::str_arg(args, "mode").unwrap_or("filename"), "content");
         let max_results = Self::int_arg(args, "max_results", 100)?.clamp(1, 500) as usize;
-        let grant = brokered::read_grant()?;
+        let grant = brokered::read_grant(None)?;
         let under = |p: &String| dir == "." || crate::cred::caveats::inside(p, &dir);
 
         let mut matches = Vec::new();

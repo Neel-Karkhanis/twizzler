@@ -494,7 +494,7 @@ struct GlobalPageAlloc {
 }
 
 impl GlobalPageAlloc {
-    fn extend(&mut self, len: usize, mapper: &VirtContext) {
+    fn extend(&mut self, len: usize) {
         let cursor = MappingCursor::new(self.end, len);
         // TODO: wait-ok?
         let settings = MappingSettings::new(
@@ -504,9 +504,9 @@ impl GlobalPageAlloc {
         );
         let mut phys = ZeroPageProvider::new(FrameAllocFlags::KERNEL, settings);
 
-        mapper.with_arch(KERNEL_SCTX, |arch| {
-            arch.map(cursor, &mut phys);
-        });
+        // We hold this allocator's spinlock, and usually the kernel heap's. Going through the kernel
+        // VirtContext would lock its secctx mutex, and sleeping on that leaves both spinlocks held.
+        ArchContext::map_kernel(cursor, &mut phys);
         self.end = self.end.offset(len).unwrap();
         // Safety: the extension is backed by memory that is directly after the previous call to
         // extend.
@@ -515,7 +515,7 @@ impl GlobalPageAlloc {
         }
     }
 
-    fn init(&mut self, mapper: &VirtContext) {
+    fn init(&mut self) {
         let len = 2 * 1024 * 1024;
         let cursor = MappingCursor::new(self.end, len);
         let settings = MappingSettings::new(
@@ -525,9 +525,7 @@ impl GlobalPageAlloc {
         );
         let mut phys = ZeroPageProvider::new(FrameAllocFlags::KERNEL, settings);
 
-        mapper.with_arch(KERNEL_SCTX, |arch| {
-            arch.map(cursor, &mut phys);
-        });
+        ArchContext::map_kernel(cursor, &mut phys);
         self.end = self.end.offset(len).unwrap();
         // Safety: the initial is backed by memory.
         unsafe {
@@ -556,7 +554,7 @@ impl KernelMemoryContext for VirtContext {
                     .size()
                     .next_multiple_of(Table::level_to_page_size(Table::last_level()))
                     * 2;
-                glb.extend(size, self);
+                glb.extend(size);
                 glb.alloc.allocate_first_fit(layout).unwrap()
             }
             Ok(x) => x,
@@ -572,7 +570,7 @@ impl KernelMemoryContext for VirtContext {
 
     fn init_allocator(&self) {
         let mut glb = GLOBAL_PAGE_ALLOC.lock();
-        glb.init(self);
+        glb.init();
     }
 
     fn prep_smp(&self) {

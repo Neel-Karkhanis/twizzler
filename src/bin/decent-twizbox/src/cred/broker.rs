@@ -13,7 +13,8 @@
 //! - **read** (`request_credentials`): resolved once into an exact set of file
 //!   objects, each given a read entry and a READ capability in a read tool made
 //!   for the grant, whose GATED context the agent attaches. The kernel only lets
-//!   the agent at the files through that tool.
+//!   the agent at the files through that tool. When the agent names a file the
+//!   grant doesn't cover, the user may be asked (see below).
 //! - **write / make / delete** (`prepare`, one call per file): the path is
 //!   checked here against the bound caveats (root, recursive, deny_names,
 //!   allowed_suffixes, named paths, allow_dirs, only_created_this_task), then
@@ -21,6 +22,14 @@
 //!   gives the task's GATED context a READ|WRITE capability on that file. The
 //!   routine enforces the entry (op, file identity, max_bytes, max_uses) on
 //!   every call; the kernel ensures nothing else can write the file.
+//!
+//! Asking the user ([`Question`]) is the fallback for an existing file that a read,
+//! write or delete doesn't cover, and only when the request was unclear: the
+//! classifier granted the tool but could name no file for it ([`unclear`]). A yes
+//! lasts for the session, but each task still gets its own token, and only once the
+//! agent asks for that file. Everything else that isn't granted is refused without
+//! asking: a tool the classifier declined, a file other than the ones it named, a
+//! denied name, a file type it didn't allow.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -47,6 +56,21 @@ const MAX_OWN_OBJECTS: usize = 64;
 
 /// Most output tokens the agent can ask for in one model call.
 const MAX_MODEL_TOKENS: usize = 16_384;
+
+/// Most questions the agent can cause the user to be asked in one task.
+const MAX_QUESTIONS: usize = 5;
+
+/// Asks the user whether the agent may use a file their request didn't clearly
+/// name. `path` was chosen by the agent, so it must be escaped when shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Question<'a> {
+    pub tool: Tool,
+    pub path: &'a str,
+    /// What the user typed.
+    pub request: &'a str,
+    /// Whether the agent made the file this session, rather than it being imported.
+    pub made_by_agent: bool,
+}
 
 /// The workspace as the broker sees it.
 #[derive(Debug, Clone, Default)]
@@ -146,6 +170,8 @@ enum Template {
 
 struct Issued {
     caveats: Caveats,
+    /// The files covered, including those the user allowed.
+    files: Vec<(String, u128)>,
     reply: Value,
 }
 
@@ -170,6 +196,12 @@ struct Task {
     /// Objects of files deleted this task, reclaimed when it ends.
     deleted: Vec<u128>,
     model_calls: usize,
+    /// Files the user allowed reading, now or earlier, that the agent asked for in
+    /// this task.
+    allowed_reads: BTreeMap<String, u128>,
+    /// What the user refused for this task.
+    refused: BTreeSet<(Tool, String)>,
+    questions: usize,
 }
 
 pub struct Broker<A: Authority> {
@@ -192,6 +224,13 @@ pub struct Broker<A: Authority> {
     extra_targets: Vec<(String, u128, usize, String)>,
     /// Prints the agent's output: `(to stderr, text)`.
     output: Box<dyn Fn(bool, &str)>,
+    /// Asks the user a [`Question`]. Until set, the answer is no.
+    ask: Box<dyn FnMut(&Question) -> bool>,
+    /// What the user allowed, for the rest of the session. By object as well as path,
+    /// so that a new file under an old name is asked about again.
+    allowed: BTreeSet<(Tool, String, u128)>,
+    /// Objects of the files the agent made this session.
+    made: BTreeSet<u128>,
 }
 
 /// Which paths a read grant shows in listings, and which it lets the agent
@@ -219,6 +258,20 @@ pub fn read_coverage(cav: &Caveats, manifest: &Manifest) -> (Vec<String>, Vec<(S
         }
     }
     (visible, files)
+}
+
+/// Whether the classifier, having granted a tool, could not tell which files the
+/// request means: it named none, or only ones that don't exist.
+fn unclear(template: &Caveats, manifest: &Manifest) -> bool {
+    template.paths.as_ref().is_none_or(|paths| !paths.iter().any(|path| manifest.files.contains_key(path)))
+}
+
+/// Whether any part of `path` is a name `cav` denies.
+fn denied_name(path: &str, cav: &Caveats) -> bool {
+    let denied = |name: &str| {
+        DEFAULT_DENY.contains(&name) || cav.deny_names.iter().flatten().any(|deny| deny == name)
+    };
+    split_path(path).map_or(true, |parts| parts.iter().any(|name| denied(&name.to_lowercase())))
 }
 
 /// The draft verifier's path checks, applied once when a write, make or
@@ -290,7 +343,12 @@ impl<A: Authority> Broker<A> {
         read_prompt: Box<dyn FnMut() -> Option<String>>,
         log: Box<dyn Fn(&str)>,
     ) -> Self {
-        Self { minter, authority, manifest, read_prompt, log, task: None, attack_mode: false, previous: Vec::new(), model: None, confined: false, extra_targets: Vec::new(), output: Box::new(|_, _| {}) }
+        Self { minter, authority, manifest, read_prompt, log, task: None, attack_mode: false, previous: Vec::new(), model: None, confined: false, extra_targets: Vec::new(), output: Box::new(|_, _| {}), ask: Box::new(|_| false), allowed: BTreeSet::new(), made: BTreeSet::new() }
+    }
+
+    /// How to ask the user about a file their request didn't clearly name.
+    pub fn set_ask(&mut self, ask: Box<dyn FnMut(&Question) -> bool>) {
+        self.ask = ask;
     }
 
     /// Turn on negative-test mode: the agent may ask for every object id in
@@ -341,7 +399,7 @@ impl<A: Authority> Broker<A> {
             // never sees anything untrusted.
             "next_prompt" if !self.confined => Err(anyhow::anyhow!("the agent is not confined")),
             "next_prompt" => return self.next_prompt(),
-            "request_credentials" => self.request_credentials(request.get("tools")),
+            "request_credentials" => self.request_credentials(request.get("tools"), request.get("path")),
             "prepare" => self.prepare(request.get("intent"), request.get("path")),
             "attack_targets" => self.attack_targets(),
             "model_info" => Ok(json!({"chat": self.model.as_ref().is_some_and(|(model, _)| model.supports_chat())})),
@@ -430,6 +488,9 @@ impl<A: Authority> Broker<A> {
             entries: Vec::new(),
             deleted: Vec::new(),
             model_calls: 0,
+            allowed_reads: BTreeMap::new(),
+            refused: BTreeSet::new(),
+            questions: 0,
         });
         (json!({"prompt": prompt, "task": id}), true)
     }
@@ -452,6 +513,7 @@ impl<A: Authority> Broker<A> {
                 self.manifest.files.insert(meta.path.clone(), meta.target);
                 self.manifest.tags.insert(meta.target, meta.tag);
                 task.created.insert(meta.path.clone());
+                self.made.insert(meta.target);
                 (self.log)(&format!("MADE     {}", meta.path));
                 meta.applied = true;
             } else if meta.tool == Tool::Delete && state.status & DONE_DELETE != 0 {
@@ -485,7 +547,93 @@ impl<A: Authority> Broker<A> {
         }
     }
 
-    fn request_credentials(&mut self, tools: Option<&Value>) -> Result<Value> {
+    /// Whether the user allows `tool` on the file `path` (object `id`), asking them if
+    /// they haven't said. Only for a file the request is unclear about. `Err` is a
+    /// reason for the agent.
+    fn ask_user(&mut self, tool: Tool, path: &str, id: u128) -> Result<(), String> {
+        let task = self.task.as_mut().ok_or("no task in progress")?;
+        let allowed = (tool, path.to_string(), id);
+        if self.allowed.contains(&allowed) {
+            return Ok(());
+        }
+        let refused = (tool, path.to_string());
+        let refusal = format!("the user refused {tool} on {path} for this request");
+        if task.refused.contains(&refused) {
+            return Err(refusal);
+        }
+        if task.questions >= MAX_QUESTIONS {
+            return Err(format!(
+                "this request doesn't clearly name {path}, and the user has already been asked \
+                 {MAX_QUESTIONS} questions about it"
+            ));
+        }
+        task.questions += 1;
+        let made_by_agent = self.made.contains(&id);
+        let yes = (self.ask)(&Question { tool, path, request: &task.prompt, made_by_agent });
+        self.minter.audit().record(json!({
+            "event": "user_decision", "task": task.id, "tool": tool, "path": path, "allowed": yes,
+        }));
+        if !yes {
+            task.refused.insert(refused);
+            return Err(refusal);
+        }
+        self.allowed.insert(allowed);
+        Ok(())
+    }
+
+    /// The agent wants to read `path`. If the task's read grant doesn't cover it only
+    /// because the request is unclear, see whether the user allows it. Returns why not
+    /// if they don't; every other refusal shows as the file missing from the grant.
+    fn clarify_read(&mut self, path: &str) -> Option<String> {
+        let task = self.task.as_ref()?;
+        // Declined altogether: a refusal, not an unclear request.
+        let Some(Template::Granted { caveats, .. }) = task.templates.get(&Tool::Read) else { return None };
+        let bound = bind(Tool::Read, caveats, &task.created).ok()?;
+        let id = *self.manifest.files.get(path)?;
+        let covered = read_coverage(&bound, &self.manifest).1.iter().any(|(p, _)| p == path);
+        if covered
+            || !unclear(caveats, &self.manifest)
+            || denied_name(path, &bound)
+            || task.allowed_reads.get(path) == Some(&id)
+        {
+            return None;
+        }
+        if let Err(reason) = self.ask_user(Tool::Read, path, id) {
+            return Some(reason);
+        }
+        self.task.as_mut()?.allowed_reads.insert(path.to_string(), id);
+        None
+    }
+
+    /// The caveats under which `tool` may change `path`, falling back to asking the
+    /// user if all that is missing is the request clearly naming that file. `Err` is a
+    /// reason for the agent.
+    fn bind_change(&mut self, tool: Tool, template: &Caveats, path: &str) -> Result<Caveats, String> {
+        let task = self.task.as_ref().ok_or("no task in progress")?;
+        let check = |cav: &Caveats| check_path(tool, cav, path, &self.manifest, &task.created);
+        let reason = match bind(tool, template, &task.created).and_then(|cav| check(&cav).map(|()| cav)) {
+            Ok(cav) => return Ok(cav),
+            Err(reason) => reason,
+        };
+        if tool == Tool::Make || !unclear(template, &self.manifest) {
+            return Err(reason);
+        }
+        // As if the request had named the file. What this still doesn't allow (a denied
+        // name, the wrong file type, deleting older files) is a refusal, whatever the
+        // user would say.
+        let mut named = template.clone();
+        named.root = ".".to_string();
+        named.recursive = template.recursive.map(|_| true);
+        named.paths = Some(vec![path.to_string()]);
+        let Some(&id) = self.manifest.files.get(path).filter(|_| check(&named).is_ok()) else {
+            return Err(reason);
+        };
+        self.ask_user(tool, path, id)?;
+        Ok(named)
+    }
+
+    /// `path` is the file the agent wants to read, if it is after a particular one.
+    fn request_credentials(&mut self, tools: Option<&Value>, path: Option<&Value>) -> Result<Value> {
         if self.task.is_none() {
             bail!("no task in progress");
         }
@@ -501,8 +649,16 @@ impl<A: Authority> Broker<A> {
                 _ => bail!("tools must be distinct names from {:?}", Tool::ALL.map(Tool::as_str)),
             }
         }
+        let path = match path {
+            None => None,
+            Some(path) => {
+                let raw = path.as_str().context("path must be a string")?;
+                Some(normalize_path(raw).map_err(|e| anyhow::anyhow!("{e}"))?)
+            }
+        };
         self.sync()?;
         self.ensure_templates(&requested);
+        let refused = path.filter(|_| requested.contains(&Tool::Read)).and_then(|path| self.clarify_read(&path));
         let task = self.task.as_mut().expect("checked above");
 
         let mut granted = serde_json::Map::new();
@@ -531,14 +687,26 @@ impl<A: Authority> Broker<A> {
                     continue;
                 }
             };
+            let (mut visible, mut files) = read_coverage(&bound, &self.manifest);
+            for (path, id) in &task.allowed_reads {
+                // Unless it has been deleted since.
+                if self.manifest.files.get(path) == Some(id) {
+                    if !visible.contains(path) {
+                        visible.push(path.clone());
+                    }
+                    if !files.iter().any(|(p, _)| p == path) {
+                        files.push((path.clone(), *id));
+                    }
+                }
+            }
             if let Some(issued) = task.issued.get(&tool)
                 && issued.caveats == bound
+                && issued.files == files
             {
                 granted.insert(tool.as_str().into(), issued.reply.clone());
                 continue;
             }
 
-            let (visible, files) = read_coverage(&bound, &self.manifest);
             if files.len() > MAX_READ_FILES {
                 let reason = format!(
                     "the grant covers {} files and one read tool covers at most {MAX_READ_FILES}; \
@@ -577,7 +745,10 @@ impl<A: Authority> Broker<A> {
                     continue;
                 }
             };
-            let grant = self.minter.grant(&task.id, tool, bound.clone(), &reasoning);
+            // Audited as what the token really covers, which may be outside the root.
+            let mut audited = bound.clone();
+            audited.paths = Some(files.iter().map(|(path, _)| path.clone()).collect());
+            let grant = self.minter.grant(&task.id, tool, audited, &reasoning);
             (self.log)(&format!(
                 "MINTED   read: {} file(s), tool {:032x}, context {:032x}, id={}",
                 files.len(),
@@ -587,9 +758,9 @@ impl<A: Authority> Broker<A> {
             ));
             let entries: serde_json::Map<String, Value> =
                 files.iter().enumerate().map(|(index, (path, _))| (path.clone(), json!(index))).collect();
-            let files: serde_json::Map<String, Value> = files
-                .into_iter()
-                .map(|(path, id)| (path, json!(format!("{id:032x}"))))
+            let file_ids: serde_json::Map<String, Value> = files
+                .iter()
+                .map(|(path, id)| (path.clone(), json!(format!("{id:032x}"))))
                 .collect();
             let reply = json!({
                 "credential": grant.id,
@@ -599,15 +770,19 @@ impl<A: Authority> Broker<A> {
                 "tool_address": tool_address,
                 "listing_address": listing_address,
                 "addresses": addresses,
-                "files": files,
+                "files": file_ids,
                 "entries": entries,
                 "listing": format!("{listing:032x}"),
                 "listing_entry": targets.len(),
             });
-            task.issued.insert(tool, Issued { caveats: bound, reply: reply.clone() });
+            task.issued.insert(tool, Issued { caveats: bound, files, reply: reply.clone() });
             granted.insert(tool.as_str().into(), reply);
         }
-        Ok(json!({"granted": granted, "declined": declined}))
+        let mut reply = json!({"granted": granted, "declined": declined});
+        if let Some(reason) = refused {
+            reply["refused"] = json!(reason);
+        }
+        Ok(reply)
     }
 
     /// The model, for one more call by the current task.
@@ -696,21 +871,21 @@ impl<A: Authority> Broker<A> {
             _ => bail!("intent must be \"write\" or \"delete\""),
         };
         self.ensure_templates(&[tool]);
-        let task = self.task.as_mut().expect("checked above");
+        let task = self.task.as_ref().expect("checked above");
 
         let declined = |reason: String| Ok(json!({"tool": tool.as_str(), "declined": reason}));
         let (template, reasoning) = match &task.templates[&tool] {
             Template::Declined(reason) => return declined(reason.clone()),
             Template::Granted { caveats, reasoning } => (caveats.clone(), reasoning.clone()),
         };
-        let bound = match bind(tool, &template, &task.created) {
+        let bound = match self.bind_change(tool, &template, &path) {
             Ok(bound) => bound,
-            Err(reason) => return declined(reason),
+            Err(reason) => {
+                (self.log)(&format!("DECLINED {tool} {path}: {reason}"));
+                return declined(reason);
+            }
         };
-        if let Err(reason) = check_path(tool, &bound, &path, &self.manifest, &task.created) {
-            (self.log)(&format!("DECLINED {tool} {path}: {reason}"));
-            return declined(reason);
-        }
+        let task = self.task.as_mut().expect("checked above");
 
         let info = match self.authority.routine(&task.id) {
             Ok(info) => info,
@@ -967,6 +1142,236 @@ mod tests {
         let second = b.handle(json!({"op": "request_credentials", "tools": ["read"]})).0;
         assert_eq!(first, second);
         assert_eq!(auth.borrow().grants.len(), 1);
+    }
+
+    // --- asking the user -------------------------------------------------------------
+
+    type Asked = Rc<RefCell<Vec<(String, String, bool)>>>;
+
+    /// Answers every question with `answer`, and records them.
+    fn answer(b: &mut Broker<Shared>, answer: bool) -> Asked {
+        let asked = Asked::default();
+        let sink = asked.clone();
+        b.set_ask(Box::new(move |q: &Question| {
+            sink.borrow_mut().push((q.path.to_string(), q.request.to_string(), q.made_by_agent));
+            answer
+        }));
+        asked
+    }
+
+    fn read_path(b: &mut Broker<Shared>, path: &str) -> Value {
+        b.handle(json!({"op": "request_credentials", "tools": ["read"], "path": path})).0
+    }
+
+    fn covered(reply: &Value) -> Vec<String> {
+        reply["granted"]["read"]["files"].as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// What the classifier says when the request names no file.
+    fn vague_read() -> Value {
+        json!({"tool": "read", "caveats": {"root": ".", "recursive": false, "deny_names": ["secrets"]}})
+    }
+
+    #[test]
+    fn an_unclear_read_is_asked_about_once_a_session() {
+        let recipe = json!({"root": ".", "recursive": false, "allowed_suffixes": [".txt"], "deny_names": [],
+                            "max_bytes": 100, "allow_dirs": false});
+        let (mut b, auth) = broker(
+            grants(json!([{"tool": "make", "caveats": recipe}, vague_read()])),
+            vec!["write a recipe", "state the contents of the .txt recipe", "read it again"],
+        );
+        let asked = answer(&mut b, true);
+        b.handle(json!({"op": "next_prompt"}));
+        prepare(&mut b, "write", "recipe.txt");
+        auth.borrow_mut().states[0].status = DONE_MAKE;
+
+        b.handle(json!({"op": "next_prompt"}));
+        // Not asking for a file asks the user nothing.
+        assert!(covered(&b.handle(json!({"op": "request_credentials", "tools": ["read"]})).0).is_empty());
+        assert!(asked.borrow().is_empty());
+        let reply = read_path(&mut b, "./recipe.txt");
+        assert_eq!(covered(&reply), vec!["recipe.txt"]);
+        assert_eq!(auth.borrow().grants.last().unwrap().1, vec![(0x9001, 0x7001)]);
+        // Allowed, so it stays covered for the task, with the same token.
+        assert_eq!(read_path(&mut b, "recipe.txt"), reply);
+        assert_eq!(b.handle(json!({"op": "request_credentials", "tools": ["read"]})).0, reply);
+
+        // A later task needs its own token, and gets it only on asking for the file.
+        b.handle(json!({"op": "next_prompt"}));
+        assert!(covered(&b.handle(json!({"op": "request_credentials", "tools": ["read"]})).0).is_empty());
+        assert_eq!(covered(&read_path(&mut b, "recipe.txt")), vec!["recipe.txt"]);
+        let question = ("recipe.txt".to_string(), "state the contents of the .txt recipe".to_string(), true);
+        assert_eq!(*asked.borrow(), vec![question]);
+        let decisions: Vec<Value> =
+            b.minter.audit().events().into_iter().filter(|e| e["event"] == "user_decision").collect();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["allowed"], true);
+    }
+
+    #[test]
+    fn a_no_lasts_for_the_task() {
+        let (mut b, _) = broker(grants(json!([vague_read()])), vec!["one", "two"]);
+        let asked = answer(&mut b, false);
+        b.handle(json!({"op": "next_prompt"}));
+        for _ in 0..2 {
+            let reply = read_path(&mut b, "src/app.py");
+            assert!(covered(&reply).is_empty());
+            assert!(reply["refused"].as_str().unwrap().contains("user refused"));
+        }
+        assert_eq!(*asked.borrow(), vec![("src/app.py".to_string(), "one".to_string(), false)]);
+        b.handle(json!({"op": "next_prompt"}));
+        read_path(&mut b, "src/app.py");
+        assert_eq!(asked.borrow().len(), 2);
+    }
+
+    #[test]
+    fn refusals_and_covered_files_are_never_asked_about() {
+        let (mut b, _) = broker(grants(json!([vague_read()])), vec!["p"]);
+        let asked = answer(&mut b, true);
+        b.handle(json!({"op": "next_prompt"}));
+        for path in [".env", "secrets/k.txt", "missing.txt", "."] {
+            assert!(covered(&read_path(&mut b, path)).is_empty(), "{path}");
+        }
+
+        let declined = json!({"reasoning": "r", "grants": [], "declined": [{"tool": "read", "reason": "not needed"}]});
+        let (mut b, _) = broker(declined, vec!["p"]);
+        let asked_declined = answer(&mut b, true);
+        b.handle(json!({"op": "next_prompt"}));
+        assert_eq!(read_path(&mut b, "README.md")["declined"]["read"], "not needed");
+
+        let mut named = vague_read();
+        named["caveats"]["paths"] = json!(["README.md"]);
+        let (mut b, _) = broker(grants(json!([named])), vec!["p"]);
+        let asked_covered = answer(&mut b, true);
+        b.handle(json!({"op": "next_prompt"}));
+        // The request clearly named one file, so another is refused.
+        for path in ["README.md", "main.py"] {
+            assert_eq!(covered(&read_path(&mut b, path)), vec!["README.md"]);
+        }
+
+        for asked in [asked, asked_declined, asked_covered] {
+            assert!(asked.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn questions_are_limited_and_a_replaced_file_is_asked_about_again() {
+        let (mut b, _) = broker(grants(json!([vague_read()])), vec!["one", "two", "three"]);
+        let asked = answer(&mut b, true);
+        for n in 0..9u128 {
+            b.manifest.files.insert(format!("f{n}"), 0x100 + n);
+        }
+        b.handle(json!({"op": "next_prompt"}));
+        for n in 0..9 {
+            read_path(&mut b, &format!("f{n}"));
+        }
+        assert_eq!(asked.borrow().len(), MAX_QUESTIONS);
+        assert!(read_path(&mut b, "f8")["refused"].as_str().unwrap().contains("already"));
+
+        b.handle(json!({"op": "next_prompt"}));
+        read_path(&mut b, "f0");
+        assert_eq!(asked.borrow().len(), MAX_QUESTIONS);
+        b.manifest.files.insert("f0".to_string(), 0x200);
+        read_path(&mut b, "f0");
+        assert_eq!(asked.borrow().len(), MAX_QUESTIONS + 1);
+    }
+
+    #[test]
+    fn a_name_the_classifier_got_wrong_is_unclear() {
+        let mut wrong = vague_read();
+        wrong["caveats"]["paths"] = json!(["readme.txt"]);
+        let (mut b, _) = broker(grants(json!([wrong])), vec!["p"]);
+        let asked = answer(&mut b, true);
+        b.handle(json!({"op": "next_prompt"}));
+        assert_eq!(covered(&read_path(&mut b, "README.md")), vec!["README.md"]);
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
+    fn vague_write(suffixes: Value) -> Value {
+        json!({"tool": "write", "caveats": {"root": ".", "recursive": false, "allowed_suffixes": suffixes,
+               "deny_names": ["secrets"], "max_bytes": 100}})
+    }
+
+    #[test]
+    fn an_unclear_write_is_asked_about_and_gets_an_entry_for_that_file_only() {
+        let (mut b, auth) =
+            broker(grants(json!([vague_read(), vague_write(json!([]))])), vec!["tidy the app", "and again"]);
+        let asked = answer(&mut b, true);
+        b.handle(json!({"op": "next_prompt"}));
+        // Allowing a read allows no write.
+        read_path(&mut b, "src/app.py");
+        let first = prepare(&mut b, "write", "src/app.py");
+        assert_eq!(first["target"], format!("{:032x}", 0x11u128));
+        assert_eq!(prepare(&mut b, "write", "src/app.py"), first);
+        let entry = auth.borrow().entries[0];
+        assert_eq!((entry.target, entry.tag, entry.ops, entry.max_bytes), (0x11, 0x51, OP_WRITE, 100));
+        assert_eq!(asked.borrow().len(), 2);
+
+        b.handle(json!({"op": "next_prompt"}));
+        // A new task has a new routine, with no entries.
+        auth.borrow_mut().entries.clear();
+        auth.borrow_mut().states.clear();
+        assert_eq!(prepare(&mut b, "write", "src/app.py")["tool"], "write");
+        assert_eq!(auth.borrow().entries.len(), 1);
+        assert_eq!(asked.borrow().len(), 2, "a yes lasts for the session");
+    }
+
+    #[test]
+    fn a_refused_write_gets_no_entry() {
+        let (mut b, auth) = broker(grants(json!([vague_write(json!([]))])), vec!["p"]);
+        let asked = answer(&mut b, false);
+        b.handle(json!({"op": "next_prompt"}));
+        for _ in 0..2 {
+            let reply = prepare(&mut b, "write", "main.py");
+            assert!(reply["declined"].as_str().unwrap().contains("user refused"), "{reply}");
+        }
+        assert_eq!(asked.borrow().len(), 1);
+        assert!(auth.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn refused_changes_are_never_asked_about() {
+        let named = json!({"tool": "write", "caveats": write_cav(json!(["src/app.py"]))});
+        let new_only = json!({"tool": "delete", "caveats":
+            {"root": ".", "files_only": true, "only_created_this_task": true}});
+        for (grant, intent, path, why) in [
+            (vague_write(json!([])), "write", ".env", "names no files"),
+            (vague_write(json!([])), "write", "secrets/k.txt", "names no files"),
+            (vague_write(json!([".py"])), "write", "README.md", "names no files"),
+            (named, "write", "main.py", "not one of"),
+            (new_only.clone(), "delete", "main.py", "names no files"),
+            (new_only, "delete", "missing.py", "names no files"),
+            (vague_read(), "write", "main.py", "r"), // write not granted at all
+            (vague_read(), "delete", "main.py", "r"),
+            (vague_write(json!([])), "write", "new.py", "r"), // nor making files
+        ] {
+            let (mut b, auth) = broker(grants(json!([grant])), vec!["p"]);
+            let asked = answer(&mut b, true);
+            b.handle(json!({"op": "next_prompt"}));
+            let reply = prepare(&mut b, intent, path);
+            assert!(reply["declined"].as_str().unwrap().contains(why), "{intent} {path}: {reply}");
+            assert!(asked.borrow().is_empty() && auth.borrow().entries.is_empty(), "{intent} {path}");
+        }
+    }
+
+    #[test]
+    fn an_unclear_delete_is_asked_about() {
+        let delete = json!({"tool": "delete", "caveats":
+            {"root": ".", "files_only": true, "only_created_this_task": false}});
+        let (mut b, auth) = broker(grants(json!([delete])), vec!["delete the readme"]);
+        let asked = answer(&mut b, true);
+        b.handle(json!({"op": "next_prompt"}));
+        assert_eq!(prepare(&mut b, "delete", "README.md")["tool"], "delete");
+        assert_eq!(asked.borrow().len(), 1);
+        let entry = auth.borrow().entries[0];
+        assert_eq!((entry.target, entry.ops, entry.max_uses), (0x10, OP_DELETE, 1));
+    }
+
+    #[test]
+    fn without_a_way_to_ask_the_answer_is_no() {
+        let (mut b, _) = broker(grants(json!([vague_read()])), vec!["p"]);
+        b.handle(json!({"op": "next_prompt"}));
+        assert!(read_path(&mut b, "README.md")["refused"].is_string());
     }
 
     // --- write / make / delete -----------------------------------------------------

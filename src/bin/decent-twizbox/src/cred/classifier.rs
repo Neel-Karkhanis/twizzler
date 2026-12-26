@@ -59,7 +59,12 @@ allowed_suffixes taken from the request ([\".py\"] for a code task if no other \
 language is implied). Each make credential creates one file; the agent asks \
 again for the next one.
 - Grant read, write or delete WITHOUT paths if the task needs them. The system \
-then limits them to files the agent created during this request.
+then limits them to files the agent created during this request, and asks the \
+user about any other file the agent then wants. So if the task needs an existing \
+file but you can't tell which one, don't decline the tool for that reason, and \
+don't guess the file's name or extension (for write, set allowed_suffixes to []).
+- Files made in earlier requests already exist: for deleting one of those, \
+only_created_this_task is false.
 
 Rules:
 - Grant only what the request needs. If the user names a folder, use it as \

@@ -23,12 +23,14 @@ mod demo;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use monitor_api::{CompartmentFlags, CompartmentLoader, NewCompartmentFlags};
 use twizbox::cred::authority::TwizzlerAuthority;
-use twizbox::cred::broker::{Broker, Manifest};
+use twizbox::cred::broker::{Broker, Manifest, Question};
+use twizbox::cred::caveats::Tool;
 use twizbox::cred::channel::{BrokerEnd, Served};
 use twizbox::cred::classifier::Classifier;
 use twizbox::cred::minter::{AuditLog, Minter};
@@ -238,6 +240,36 @@ fn read_prompt() -> Option<String> {
     }
 }
 
+/// Faster than this, a line was typed before the question was shown.
+const TYPED_AHEAD: Duration = Duration::from_millis(300);
+
+/// Ask the user about a file their request didn't clearly name. Anything but a yes is
+/// a no, and a deletion needs the whole word.
+fn ask_user(question: &Question) -> bool {
+    // The agent may have picked the file's name, so nothing in it reaches the terminal raw.
+    let origin = if question.made_by_agent { "made by the agent this session" } else { "imported" };
+    let request: String = question.request.chars().filter(|c| !c.is_control()).take(200).collect();
+    println!("\n[broker] PERMISSION NEEDED: your request doesn't say exactly which file it means");
+    println!("  your request:        {request}");
+    println!("  the agent wants to:  {} \"{}\" ({origin})", question.tool, question.path.escape_default());
+    let delete = question.tool == Tool::Delete;
+    let stdin = std::io::stdin();
+    loop {
+        print!("  Allow this until you exit the broker? {} ", if delete { "[yes/N]" } else { "[y/N]" });
+        let _ = std::io::stdout().flush();
+        let shown = Instant::now();
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) if shown.elapsed() < TYPED_AHEAD => println!("  (ignored what was typed before the question)"),
+            Ok(_) => {
+                let answer = line.trim().to_lowercase();
+                return answer == "yes" || (answer == "y" && !delete);
+            }
+        }
+    }
+}
+
 fn import_workspace(authority: &mut TwizzlerAuthority, root: &Path) -> Result<Manifest> {
     let (files, skipped) = collect_files(root).with_context(|| format!("failed to read {}", root.display()))?;
     let mut manifest = Manifest::default();
@@ -312,6 +344,7 @@ fn main() -> Result<()> {
     let mut broker = Broker::new(minter, authority, manifest, Box::new(read_prompt), Box::new(log));
     // Room for every step's retries and for delegated agents.
     broker.set_model(Arc::new(Thinking(model)), (args.max_steps * 10).max(200));
+    broker.set_ask(Box::new(ask_user));
     broker.set_output(Box::new(|stderr, text| {
         if stderr {
             eprint!("{text}");

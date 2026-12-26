@@ -63,10 +63,15 @@ impl BrokerClient {
     /// Ask for credentials for `tools` in the current task. The reply is
     /// `{"granted": {tool: grant}, "declined": {tool: reason}}`; a read grant
     /// names the read tool, its context, and each covered file's object and entry
-    /// (see `Broker::request_credentials`).
-    pub fn request_credentials(&mut self, tools: &[Tool]) -> Result<Value> {
+    /// (see `Broker::request_credentials`). With `path`, the file to be read, the
+    /// broker may ask the user about it; if that fails, `"refused"` says why.
+    pub fn request_credentials(&mut self, tools: &[Tool], path: Option<&str>) -> Result<Value> {
         let names: Vec<&str> = tools.iter().map(|tool| tool.as_str()).collect();
-        self.end.call(&json!({"op": "request_credentials", "tools": names}))
+        let mut request = json!({"op": "request_credentials", "tools": names});
+        if let Some(path) = path {
+            request["path"] = json!(path);
+        }
+        self.end.call(&request)
     }
 
     /// Ask for one file permission: `intent` is `"write"` (the broker picks

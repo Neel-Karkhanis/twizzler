@@ -213,6 +213,8 @@ pub struct ReadGrant {
     pub files: Files,
     /// The sealed listing and its entry.
     listing: (usize, u32),
+    /// Why the file asked for isn't covered, if the user was asked about it.
+    refused: Option<String>,
 }
 
 fn hex_id(value: &Value) -> Result<ObjID> {
@@ -236,11 +238,13 @@ fn gated_tool(reply: &Value) -> Result<GatedTool> {
 /// Ask the broker for this task's read credential and attach its context.
 /// The broker answers repeat requests from its cache, so calling this per
 /// tool call is cheap.
-pub fn read_grant() -> Result<ReadGrant> {
+/// `path` is the file about to be read, if any: if the request didn't clearly name
+/// it, the broker asks the user.
+pub fn read_grant(path: Option<&str>) -> Result<ReadGrant> {
     SESSION.with(|s| {
         let mut s = s.borrow_mut();
         let session = s.as_mut().ok_or_else(|| anyhow!("not connected to a broker"))?;
-        let reply = session.client()?.request_credentials(&[Tool::Read])?;
+        let reply = session.client()?.request_credentials(&[Tool::Read], path)?;
         if let Some(reason) = reply["declined"].get("read").and_then(Value::as_str) {
             bail!("no read credential for this task: {reason}");
         }
@@ -262,7 +266,8 @@ pub fn read_grant() -> Result<ReadGrant> {
         let listing_entry =
             grant["listing_entry"].as_u64().ok_or_else(|| anyhow!("broker reply has no listing entry"))?;
         let listing = (address(&grant["listing_address"])?, listing_entry as u32);
-        Ok(ReadGrant { tool, files, listing })
+        let refused = reply["refused"].as_str().map(str::to_string);
+        Ok(ReadGrant { tool, files, listing, refused })
     })
 }
 
@@ -270,6 +275,9 @@ impl ReadGrant {
     /// Read a covered file, through the read tool.
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
         let Some(&(id, entry)) = self.files.get(path) else {
+            if let Some(reason) = &self.refused {
+                bail!("{reason}; don't retry");
+            }
             return Err(not_readable(&self.files, &self.visible()?, path));
         };
         self.tool.read(id, entry).map_err(|error| anyhow!("can't read {path}: {error:#}"))
