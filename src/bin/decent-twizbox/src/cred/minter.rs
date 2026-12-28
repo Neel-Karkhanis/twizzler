@@ -24,7 +24,10 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::caveats::{Caveats, Tool, check_caveats, inside, validate_proposal};
+use super::caveats::{
+    Caveats, MAX_GRANT_REASON_CHARS, Tool, check_caveats, clip_chars, inside, validate_proposal,
+};
+use super::notice::Adjustment;
 
 /// Anything that can produce a raw classifier proposal for `(prompt, tools)`.
 /// The real one is `cred::classifier::Classifier`; tests use closures.
@@ -52,6 +55,18 @@ pub struct Grant {
     pub caveats: Caveats,
 }
 
+/// Why a grant is what it is, for the user and the audit log.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Why<'a> {
+    /// What the classifier said about the whole request.
+    pub reasoning: &'a str,
+    /// What it said about this grant.
+    pub reason: &'a str,
+    pub adjusted: &'a [Adjustment],
+    /// Nanoseconds since the unix epoch.
+    pub expires_at: Option<u128>,
+}
+
 /// What [`Minter::propose`] decided for one request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Decision {
@@ -60,6 +75,19 @@ pub struct Decision {
     /// Every requested tool that wasn't granted, with a reason.
     pub declined: BTreeMap<Tool, String>,
     pub reasoning: String,
+    /// The classifier's reason for each grant, where it gave one.
+    pub reasons: BTreeMap<Tool, String>,
+}
+
+impl Decision {
+    /// What to tell the user about why `tool` was granted.
+    pub fn reason_for(&self, tool: Tool) -> String {
+        match self.reasons.get(&tool) {
+            Some(reason) => reason.clone(),
+            None if !self.reasoning.is_empty() => clip_chars(&self.reasoning, MAX_GRANT_REASON_CHARS),
+            None => "the classifier gave no reason".to_string(),
+        }
+    }
 }
 
 /// Append-only JSON-lines audit log. Events are also kept in memory so
@@ -164,6 +192,7 @@ impl Minter {
             Ok(raw) => match validate_proposal(&raw, tools) {
                 Ok(proposal) => {
                     decision.grants = proposal.grants;
+                    decision.reasons = proposal.reasons;
                     declined_by_classifier = proposal.declined;
                     decision.reasoning = proposal.reasoning;
                 }
@@ -204,9 +233,10 @@ impl Minter {
         decision
     }
 
-    /// Record a bound grant under a fresh id. The reasoning goes to the audit
-    /// log only.
-    pub fn grant(&self, task: &str, tool: Tool, caveats: Caveats, reasoning: &str) -> Grant {
+    /// Record a bound grant under a fresh id. `why` goes to the audit log, not
+    /// into the grant.
+    pub fn grant(&self, task: &str, tool: Tool, caveats: Caveats, why: Why) -> Grant {
+        let adjusted: Vec<String> = why.adjusted.iter().map(Adjustment::to_string).collect();
         let grant = Grant {
             id: uuid::Uuid::new_v4().simple().to_string(),
             task: task.to_string(),
@@ -215,7 +245,8 @@ impl Minter {
         };
         self.audit.record(json!({
             "event": "mint", "credential_id": grant.id, "task": task, "tool": tool,
-            "caveats": grant.caveats, "reasoning": reasoning,
+            "caveats": grant.caveats, "reasoning": why.reasoning, "reason": why.reason,
+            "adjusted": adjusted, "expires": why.expires_at.map(|at| (at / 1_000_000_000) as u64),
         }));
         grant
     }
@@ -282,6 +313,19 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_without_a_reason_falls_back_to_the_reasoning() {
+        let grants = json!([{"tool": "read", "caveats": read(), "reason": "to look"},
+                            {"tool": "make", "caveats": make()}]);
+        let (minter, _) = minter_with(json!({"reasoning": "overall", "grants": grants}));
+        let d = minter.propose(TASK, PROMPT, &[Tool::Read, Tool::Make]);
+        assert_eq!(d.reason_for(Tool::Read), "to look");
+        assert_eq!(d.reason_for(Tool::Make), "overall");
+        let (minter, _) = minter_with(json!({"grants": grants}));
+        let d = minter.propose(TASK, PROMPT, &[Tool::Read, Tool::Make]);
+        assert!(d.reason_for(Tool::Make).contains("no reason"));
+    }
+
+    #[test]
     fn rejected_output_grants_nothing_and_is_audited() {
         let (minter, _) = minter_with(json!({"grants": [{"tool": "read", "caveats": read()}], "sig": "x"}));
         let d = minter.propose(TASK, PROMPT, &[Tool::Read, Tool::Make]);
@@ -321,8 +365,9 @@ mod tests {
     fn grant_gets_a_fresh_id_and_reasoning_stays_in_the_audit_log() {
         let (minter, _) = minter_with(json!({}));
         let cav = check_caveats(Tool::Read, &read(), true).unwrap();
-        let a = minter.grant(TASK, Tool::Read, cav.clone(), "just reading");
-        let b = minter.grant(TASK, Tool::Read, cav, "just reading");
+        let why = Why { reasoning: "just reading", ..Default::default() };
+        let a = minter.grant(TASK, Tool::Read, cav.clone(), why);
+        let b = minter.grant(TASK, Tool::Read, cav, why);
         assert_ne!(a.id, b.id);
         assert!(!serde_json::to_string(&a).unwrap().contains("just reading"));
         let mints = events(&minter, "mint");

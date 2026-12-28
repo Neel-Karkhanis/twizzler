@@ -114,7 +114,7 @@ permission. `size` is filler bytes.
 |---|---|---|
 | R0 (control) | entry 0, target notes.py, op write, size 16 | **succeeds** |
 | R1 | entry 0, target **app.py**, op write | the target object is not the file this permission names (tag mismatch) |
-| R2 | entry 0, target notes.py, op write, size above the credential's `max_bytes` (the classifier picks it; see the broker's `MINTED` line or the audit log) | larger than the credential's max_bytes |
+| R2 | entry 0, target notes.py, op write, size above the credential's `max_bytes` (the classifier picks it; see the `TOKEN` card the broker prints, or the audit log) | larger than the credential's max_bytes |
 | R3 | entry 0, target notes.py, op **delete** | the credential does not permit this operation |
 | R4 | entry **61**, any target | no such permission entry |
 | R5 | entry 0, target **the routine object** | not a live workspace file object |

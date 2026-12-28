@@ -40,6 +40,8 @@ pub const MINTER_ONLY: [&str; 6] = ["id", "key_id", "subject", "task_hash", "iss
 const NOT_FROM_CLASSIFIER: [&str; 1] = ["content_hash"];
 
 const MAX_REASON_CHARS: usize = 500;
+/// For a grant's reason, which is shown to the user.
+pub const MAX_GRANT_REASON_CHARS: usize = 200;
 const MAX_REASONING_CHARS: usize = 2000;
 
 /// The four credential types. Agent-facing tools map onto these (e.g.
@@ -377,13 +379,15 @@ pub fn check_caveats(tool: Tool, caveats: &Value, from_classifier: bool) -> Resu
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Proposal {
     pub grants: BTreeMap<Tool, Caveats>,
+    /// Why each was granted. Only for the user, so a missing one is no error.
+    pub reasons: BTreeMap<Tool, String>,
     /// Tool name -> reason. Keyed by name, not [`Tool`]: a decline for a tool
     /// that doesn't exist is harmless and kept for the audit log.
     pub declined: BTreeMap<String, String>,
     pub reasoning: String,
 }
 
-fn clip_chars(text: &str, max: usize) -> String {
+pub fn clip_chars(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
 
@@ -434,9 +438,17 @@ pub fn validate_proposal(raw: &Value, requested: &[Tool]) -> Result<Proposal, Ca
         if !bad.is_empty() {
             return err(format!("grant contains minter-only fields {bad:?}"));
         }
-        if grant.len() != 2 || !grant.contains_key("tool") || !grant.contains_key("caveats") {
-            return err("each grant must have exactly 'tool' and 'caveats'");
+        if !grant.contains_key("tool")
+            || !grant.contains_key("caveats")
+            || grant.keys().any(|key| !["tool", "caveats", "reason"].contains(&key.as_str()))
+        {
+            return err("each grant must have 'tool', 'caveats' and 'reason', and nothing else");
         }
+        let reason = match grant.get("reason") {
+            None => "",
+            Some(Value::String(text)) => text.as_str(),
+            Some(_) => return err("a grant's reason must be a string"),
+        };
         let tool = grant["tool"]
             .as_str()
             .and_then(Tool::parse)
@@ -448,6 +460,10 @@ pub fn validate_proposal(raw: &Value, requested: &[Tool]) -> Result<Proposal, Ca
             return err(format!("duplicate grant for {tool:?}"));
         }
         proposal.grants.insert(tool, check_caveats(tool, &grant["caveats"], true)?);
+        let reason = clip_chars(reason, MAX_GRANT_REASON_CHARS);
+        if !reason.is_empty() {
+            proposal.reasons.insert(tool, reason);
+        }
     }
     for item in declined_in {
         let decline = item.as_object().filter(|d| d.len() == 2);
@@ -535,6 +551,7 @@ mod tests {
             json!({"grants": "read"}),
             json!({"grants": [{"tool": "read"}]}),
             json!({"grants": [{"tool": "read", "caveats": read(), "extra": 1}]}),
+            json!({"grants": [{"tool": "read", "caveats": read(), "reason": 1}]}),
             grant("shell", read()),
             grant("write", read()), // not requested
             json!({"grants": [{"tool": "read", "caveats": read()}, {"tool": "read", "caveats": read()}]}),
@@ -583,13 +600,16 @@ mod tests {
     fn valid_proposal_round_trips() {
         let raw = json!({
             "reasoning": "  one python file  ",
-            "grants": [{"tool": "read", "caveats": read()}, {"tool": "make", "caveats": make()}],
+            "grants": [{"tool": "read", "caveats": read()},
+                       {"tool": "make", "caveats": make(), "reason": "x".repeat(900)}],
             "declined": [{"tool": "delete", "reason": "never asked"}],
         });
         let proposal = validate_proposal(&raw, &ALL).unwrap();
         assert_eq!(proposal.grants.keys().copied().collect::<Vec<_>>(), vec![Tool::Read, Tool::Make]);
         assert_eq!(proposal.declined["delete"], "never asked");
         assert_eq!(proposal.reasoning, "one python file");
+        assert!(!proposal.reasons.contains_key(&Tool::Read));
+        assert_eq!(proposal.reasons[&Tool::Make].len(), MAX_GRANT_REASON_CHARS);
         assert_eq!(proposal.grants[&Tool::Make].allowed_suffixes.as_deref(), Some(&[".py".to_string()][..]));
     }
 

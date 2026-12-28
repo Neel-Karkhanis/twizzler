@@ -13,6 +13,10 @@
 //! 3. The broker (trusted program, owns the workspace signing key) turns each
 //!    [`minter::Grant`] into enforcement for the current task.
 //!
+//! 4. Before the agent hears back, the user is shown the token, its limits and
+//!    why ([`notice`]). The agent is never told the classifier's reasons for a
+//!    grant.
+//!
 //! # Who enforces each caveat
 //!
 //! | Caveat | Enforced by |
@@ -69,5 +73,6 @@ pub mod channel;
 pub mod classifier;
 pub mod client;
 pub mod minter;
+pub mod notice;
 pub mod routine;
 pub mod workspace;

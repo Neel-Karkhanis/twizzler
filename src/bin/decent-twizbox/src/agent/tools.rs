@@ -582,8 +582,16 @@ impl Agent {
         let path = brokered::workspace_path(Self::required_str(args, "path")?)?;
         let content = Self::required_str(args, "content")?;
         let tool = brokered::write(&path, content.as_bytes())?;
-        let verb = if tool == "make" { "created" } else { "wrote" };
-        Ok(format!("{verb} {path} ({} bytes)", content.len()))
+        let len = content.len();
+        if tool == "make" {
+            // Models tend to repeat the call to "make sure", which then needs a
+            // write credential, and report its refusal as a failure to create.
+            return Ok(format!(
+                "created {path} ({len} bytes). The file now exists with exactly this content; \
+                 don't write it again."
+            ));
+        }
+        Ok(format!("wrote {path} ({len} bytes)"))
     }
 
     /// Read through the read credential, replace exactly one occurrence, and

@@ -20,6 +20,7 @@
 
 mod demo;
 
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use twizbox::cred::caveats::Tool;
 use twizbox::cred::channel::{BrokerEnd, Served};
 use twizbox::cred::classifier::Classifier;
 use twizbox::cred::minter::{AuditLog, Minter};
+use twizbox::cred::notice::{self, DEFAULT_WIDTH, Gutter, TokenNotice};
 use twizbox::cred::workspace::collect_files;
 use twizbox::model::{
     ChatMessage, ChatReply, ModelClient, OllamaModelClient, OpenRouterModelClient, ToolSpec,
@@ -114,8 +116,46 @@ struct Args {
     demo: Option<demo::Case>,
 }
 
+thread_local! {
+    /// The terminal, which this program's one thread shares with the agent: where on
+    /// the line the agent's output has got to. Anything else printed must go through
+    /// [`say`] or call [`end_agent_line`] first.
+    static GUTTER: RefCell<Gutter> = RefCell::new(Gutter::new(
+        std::env::var("COLUMNS").ok().and_then(|width| width.parse().ok()).unwrap_or(DEFAULT_WIDTH),
+    ));
+}
+
+/// Start a new line if the agent left one unfinished. Otherwise what comes next would
+/// look like the agent's, or the agent could go on without its mark.
+fn end_agent_line() {
+    print!("{}", GUTTER.with(|gutter| gutter.borrow_mut().end_line()));
+    let _ = std::io::stdout().flush();
+}
+
+/// Print the broker's own `text`, broken into lines that fit.
+fn say(text: &str) {
+    end_agent_line();
+    print!("{}", notice::wrap(text, GUTTER.with(|gutter| gutter.borrow().width())));
+    let _ = std::io::stdout().flush();
+}
+
 fn log(message: &str) {
-    println!("[broker] {message}");
+    say(&format!("[broker] {}", notice::one_line(message)));
+}
+
+fn show_token(notice: &TokenNotice) {
+    say(&notice.to_string());
+}
+
+/// Print for the agent, marked as such.
+fn agent_output(stderr: bool, text: &str) {
+    let text = GUTTER.with(|gutter| gutter.borrow_mut().mark(text));
+    if stderr {
+        eprint!("{text}");
+    } else {
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+    }
 }
 
 fn embedded_api_key() -> Option<&'static str> {
@@ -160,21 +200,23 @@ fn model_client(args: &Args, model: String, temperature: f64, top_p: f64) -> Res
     })
 }
 
-/// Says so while waiting for the model.
-struct Thinking(Arc<dyn ModelClient>);
+/// Says what it is doing while waiting for the model.
+struct Thinking(Arc<dyn ModelClient>, &'static str);
 
 impl Thinking {
-    fn during<T>(call: impl FnOnce() -> T) -> T {
-        eprint!("\rthinking...");
+    fn during<T>(&self, call: impl FnOnce() -> T) -> T {
+        // It writes over the line it is on.
+        end_agent_line();
+        eprint!("\r{}...", self.1);
         let result = call();
-        eprint!("\r           \r");
+        eprint!("\r{}\r", " ".repeat(self.1.len() + 3));
         result
     }
 }
 
 impl ModelClient for Thinking {
     fn complete(&self, prompt: &str, max_new_tokens: usize) -> Result<String> {
-        Self::during(|| self.0.complete(prompt, max_new_tokens))
+        self.during(|| self.0.complete(prompt, max_new_tokens))
     }
 
     fn supports_chat(&self) -> bool {
@@ -182,7 +224,7 @@ impl ModelClient for Thinking {
     }
 
     fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec], max_new_tokens: usize) -> Result<ChatReply> {
-        Self::during(|| self.0.chat(messages, tools, max_new_tokens))
+        self.during(|| self.0.chat(messages, tools, max_new_tokens))
     }
 }
 
@@ -223,6 +265,7 @@ fn own_memory() -> Result<(String, u128, usize, String)> {
 fn read_prompt() -> Option<String> {
     let stdin = std::io::stdin();
     loop {
+        end_agent_line();
         print!("\ntwizbox> ");
         let _ = std::io::stdout().flush();
         let mut line = String::new();
@@ -249,13 +292,18 @@ fn ask_user(question: &Question) -> bool {
     // The agent may have picked the file's name, so nothing in it reaches the terminal raw.
     let origin = if question.made_by_agent { "made by the agent this session" } else { "imported" };
     let request: String = question.request.chars().filter(|c| !c.is_control()).take(200).collect();
-    println!("\n[broker] PERMISSION NEEDED: your request doesn't say exactly which file it means");
-    println!("  your request:        {request}");
-    println!("  the agent wants to:  {} \"{}\" ({origin})", question.tool, question.path.escape_default());
+    say(&format!(
+        "\n[broker] PERMISSION NEEDED: your request doesn't say exactly which file it means\n\
+         \x20 your request:        {}\n\
+         \x20 the agent wants to:  {} {} ({origin})",
+        notice::one_line(&request),
+        question.tool,
+        notice::quote(question.path)
+    ));
     let delete = question.tool == Tool::Delete;
     let stdin = std::io::stdin();
     loop {
-        print!("  Allow this until you exit the broker? {} ", if delete { "[yes/N]" } else { "[y/N]" });
+        print!("  Allow this until you exit the broker? {} ", if delete { "[YES/N]" } else { "[Y/N]" });
         let _ = std::io::stdout().flush();
         let shown = Instant::now();
         let mut line = String::new();
@@ -324,7 +372,7 @@ fn main() -> Result<()> {
         let _ = std::fs::create_dir_all(parent);
     }
     let minter = Minter::new(
-        Box::new(Classifier::new(classifier)),
+        Box::new(Classifier::new(Arc::new(Thinking(classifier, "deciding on a token")))),
         AuditLog::new(Some(audit_path.clone())),
         Box::new(|message: &str| log(&format!("WARNING  {message}"))),
     );
@@ -343,16 +391,10 @@ fn main() -> Result<()> {
     // 4. Serve until the user exits; every task is revoked as it ends.
     let mut broker = Broker::new(minter, authority, manifest, Box::new(read_prompt), Box::new(log));
     // Room for every step's retries and for delegated agents.
-    broker.set_model(Arc::new(Thinking(model)), (args.max_steps * 10).max(200));
+    broker.set_model(Arc::new(Thinking(model, "thinking")), (args.max_steps * 10).max(200));
     broker.set_ask(Box::new(ask_user));
-    broker.set_output(Box::new(|stderr, text| {
-        if stderr {
-            eprint!("{text}");
-        } else {
-            print!("{text}");
-            let _ = std::io::stdout().flush();
-        }
-    }));
+    broker.set_output(Box::new(agent_output));
+    broker.set_notify(Box::new(show_token));
     if args.attack_tools {
         broker.set_attack_mode(true);
         broker.add_attack_target(own_memory()?);

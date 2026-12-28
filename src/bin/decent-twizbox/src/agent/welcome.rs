@@ -1,6 +1,7 @@
 //! Renders the startup banner printed once at launch.
 
-use super::Agent;
+use super::{Agent, tools};
+use crate::cred::notice::{DEFAULT_WIDTH, agent_width};
 use crate::helpers::middle;
 
 const CUBE: [&str; 5] = [
@@ -12,11 +13,13 @@ const CUBE: [&str; 5] = [
 ];
 
 pub fn build_welcome(agent: &Agent, model: &str, provider: &str) -> String {
-    let width = std::env::var("COLUMNS")
+    let columns = std::env::var("COLUMNS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(80)
-        .clamp(68, 84);
+        .unwrap_or(DEFAULT_WIDTH);
+    // The broker marks every line, which leaves less room, and breaks those that don't
+    // fit.
+    let width = if tools::under_broker() { agent_width(columns).min(84) } else { columns.clamp(68, 84) };
     let inner = width - 4;
     let gap = 3;
     let left_width = (inner - gap) / 2;

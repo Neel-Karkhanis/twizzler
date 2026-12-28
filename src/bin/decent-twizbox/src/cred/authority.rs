@@ -130,6 +130,8 @@ struct TaskRoutine {
     object: ObjID,
     context: SecCtx,
     entry: u64,
+    /// When the token for it expires, which later file permissions don't extend.
+    revoc: Revoc,
     entries: u32,
     /// Files the task context already holds a write cap for.
     writable: BTreeSet<ObjID>,
@@ -351,13 +353,13 @@ impl TwizzlerAuthority {
 
     /// The token for a tool: the right to enter `object` at `entry`, and nowhere
     /// else, minted into `context` (which must be GATED).
-    fn mint_tool(&self, context: &mut SecCtx, object: ObjID, entry: u64) -> Result<()> {
+    fn mint_tool(&self, context: &mut SecCtx, object: ObjID, entry: u64, revoc: Revoc) -> Result<()> {
         mint(
             &self.signing_key,
             context,
             object,
             Protections::READ | Protections::WRITE | Protections::EXEC,
-            self.expiry(),
+            revoc,
             Gate::new(entry, 1, 1),
         )
     }
@@ -428,13 +430,14 @@ impl Authority for TwizzlerAuthority {
         // not even the broker needs access to this object.
         let (object, entry) = self.new_tool_object(&entries)?;
         let mut context = self.new_sealed_context(SecCtxFlags::GATED)?;
-        self.mint_tool(&mut context, object, entry)?;
         let revoc = self.expiry();
+        self.mint_tool(&mut context, object, entry, revoc)?;
         for &(file, _) in &targets {
             mint(&self.signing_key, &mut context, ObjID::from(file), Protections::READ, revoc, Gate::default())?;
         }
         let id = context.id();
-        let info = RoutineInfo { object: object.raw(), context: id.raw(), entry };
+        let info =
+            RoutineInfo { object: object.raw(), context: id.raw(), entry, expires_at: revoc.expires_at() };
         // Recorded first, so that the end of the task cleans it up even if this fails.
         self.read_tools.entry(task.to_string()).or_default().push(ReadTool { object, context, entry, listing });
         self.let_agent_attach(id)?;
@@ -443,19 +446,26 @@ impl Authority for TwizzlerAuthority {
 
     fn routine(&mut self, task: &str) -> Result<RoutineInfo> {
         if let Some(r) = self.routines.get(task) {
-            return Ok(RoutineInfo { object: r.object.raw(), context: r.context.id().raw(), entry: r.entry });
+            return Ok(RoutineInfo {
+                object: r.object.raw(),
+                context: r.context.id().raw(),
+                entry: r.entry,
+                expires_at: r.revoc.expires_at(),
+            });
         }
         let (object, entry) = self.new_tool_object(&[])?;
         self.grant_to_broker(object)
             .map_err(|error| anyhow!("failed to authorise the broker on the routine: {error:?}"))?;
 
         let mut context = self.new_sealed_context(SecCtxFlags::GATED)?;
-        self.mint_tool(&mut context, object, entry)?;
+        let revoc = self.expiry();
+        self.mint_tool(&mut context, object, entry, revoc)?;
         let id = context.id();
-        let info = RoutineInfo { object: object.raw(), context: id.raw(), entry };
+        let info =
+            RoutineInfo { object: object.raw(), context: id.raw(), entry, expires_at: revoc.expires_at() };
         self.routines.insert(
             task.to_string(),
-            TaskRoutine { object, context, entry, entries: 0, writable: BTreeSet::new() },
+            TaskRoutine { object, context, entry, revoc, entries: 0, writable: BTreeSet::new() },
         );
         self.let_agent_attach(id)?;
         Ok(info)
